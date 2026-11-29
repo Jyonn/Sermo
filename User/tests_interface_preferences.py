@@ -1,5 +1,6 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from django.test import TestCase
 from django.utils import timezone
@@ -27,7 +28,10 @@ class InterfacePreferencesTests(TestCase):
 
     def test_unset_entry_stays_unset_until_selected(self):
         result = self.client.get(self.url, **self.headers)
-        self.assertEqual(result.json()['body'], {'values': {}, 'revision': 0})
+        body = result.json()['body']
+        self.assertEqual(body['values'], {})
+        self.assertEqual(body['revision'], 0)
+        self.assertEqual(body['invisible']['remaining'], 2)
         self.assertIn('no-store', result['Cache-Control'])
         self.member.refresh_from_db()
         self.assertIsNone(self.member.interface_preferences)
@@ -40,7 +44,8 @@ class InterfacePreferencesTests(TestCase):
                   'personal_theme': {'theme': 'default', 'period': 'default|christmas:2026'},
                   'christmas_background_override': False}
         saved = self.save(values).json()['body']
-        self.assertEqual(saved, {'values': values, 'revision': 1})
+        self.assertEqual(saved['values'], values)
+        self.assertEqual(saved['revision'], 1)
         self.assertEqual(self.client.get(self.url, **self.headers_for(self.member)).json()['body'], saved)
         self.assertEqual(self.client.get(self.url, **self.headers_for(self.other_member)).json()['body']['values'], {})
         self.member.refresh_from_db()
@@ -51,8 +56,9 @@ class InterfacePreferencesTests(TestCase):
         old_device = {'square_entry': 'explore', 'square_layout_mode': 'per-channel',
                       'square_layout_friends': 'list', 'appearance': 'dark'}
         saved = self.save(old_device, 'migrate').json()['body']
-        self.assertEqual(saved, {'revision': 2, 'values': {'square_entry': 'friends', 'appearance': 'dark',
-                         'square_layout_friends': 'masonry', 'square_layout_mode': 'per-channel'}})
+        self.assertEqual(saved['revision'], 2)
+        self.assertEqual(saved['values'], {'square_entry': 'friends', 'appearance': 'dark',
+                         'square_layout_friends': 'masonry', 'square_layout_mode': 'per-channel'})
         self.assertEqual(self.save(old_device, 'migrate').json()['body'], saved)
         patched = self.save({'mobile_voice_input': 'tap'}).json()['body']
         self.assertEqual(patched['values'], {**saved['values'], 'mobile_voice_input': 'tap'})
@@ -132,3 +138,57 @@ class InterfacePreferencesTests(TestCase):
 
     def test_auto_presence_requires_chronelle_binding(self):
         self.assertEqual(self.save({'presence_mode': 'auto'}).status_code, 409)
+
+    def test_invisible_openings_are_limited_and_repeat_selection_keeps_original_deadline(self):
+        start = datetime(2026, 11, 29, 21, tzinfo=ZoneInfo('Asia/Shanghai'))
+        with patch('django.utils.timezone.now', return_value=start) as clock:
+            first = self.save({'presence_mode': 'invisible'}).json()['body']
+            self.assertEqual(first['invisible']['remaining'], 1)
+            self.assertEqual(first['invisible']['expires_at'], (start + timedelta(hours=12)).timestamp())
+            clock.return_value = start + timedelta(hours=1)
+            self.assertEqual(self.save({'presence_mode': 'invisible'}).json()['body'], first)
+            self.save({'presence_mode': 'online'})
+            second = self.save({'presence_mode': 'invisible'}).json()['body']
+            self.assertEqual(second['invisible']['remaining'], 0)
+            self.save({'presence_mode': 'busy'})
+            blocked = self.save({'presence_mode': 'invisible', 'appearance': 'dark'})
+            self.assertEqual(blocked.status_code, 429)
+            self.assertEqual(blocked.json()['identifier'], 'PRESENCE@WEEKLY_LIMIT')
+            self.assertEqual(self.client.get(self.url, **self.headers).json()['body']['values'], {'presence_mode': 'busy'})
+            clock.return_value = datetime(2026, 11, 30, tzinfo=start.tzinfo)
+            self.assertEqual(second['invisible']['resets_at'], clock.return_value.timestamp())
+            self.assertEqual(self.save({'presence_mode': 'invisible'}).json()['body']['invisible']['remaining'], 1)
+
+    @patch('Chat.models.ChatUserPreference.emit_peer_online_events')
+    def test_invisible_mode_survives_week_reset_and_expires_after_twelve_hours(self, emit_online):
+        start = datetime(2026, 11, 29, 23, 30, tzinfo=ZoneInfo('Asia/Shanghai'))
+        with patch('django.utils.timezone.now', return_value=start) as clock:
+            self.save({'presence_mode': 'invisible'})
+            clock.return_value = start + timedelta(hours=12) - timedelta(seconds=1)
+            self.member.heartbeat()
+            self.member.refresh_from_db()
+            visible_before = self.client.get(self.url, **self.headers).json()['body']
+            self.assertEqual(visible_before['values']['presence_mode'], 'invisible')
+            self.assertEqual(visible_before['invisible']['remaining'], 2)
+            self.assertFalse(self.member.json_friend(self.other_member)['is_alive'])
+            emit_online.assert_not_called()
+
+            clock.return_value = start + timedelta(hours=12)
+            visible_after = self.client.get(self.url, **self.headers).json()['body']
+            self.assertEqual(visible_after['values']['presence_mode'], 'online')
+            self.assertIsNone(visible_after['invisible']['expires_at'])
+            self.assertTrue(self.member.json_friend(self.other_member)['is_alive'])
+            self.assertEqual(self.save({'presence_mode': 'invisible'}).json()['body']['invisible']['remaining'], 1)
+
+    def test_existing_invisible_mode_uses_saved_heartbeat_and_keeps_the_opening(self):
+        now = datetime(2026, 11, 29, 23, 45, tzinfo=ZoneInfo('Asia/Shanghai'))
+        last_seen = now - timedelta(minutes=20)
+        User.objects.filter(pk=self.member.pk).update(interface_preferences={
+            'presence_mode': 'invisible', '_invisible_heartbeat': last_seen.timestamp(),
+        })
+        with patch('django.utils.timezone.now', return_value=now):
+            snapshot = self.client.get(self.url, **self.headers).json()['body']
+            self.assertEqual(snapshot['invisible']['expires_at'], (last_seen + timedelta(hours=12)).timestamp())
+            self.assertEqual(snapshot['invisible']['remaining'], 1)
+            self.save({'presence_mode': 'online'})
+            self.assertEqual(self.save({'presence_mode': 'invisible'}).json()['body']['invisible']['remaining'], 0)

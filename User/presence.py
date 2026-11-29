@@ -1,18 +1,55 @@
 from datetime import timedelta
+from zoneinfo import ZoneInfo
 
 from django.db import transaction
-from django.http import JsonResponse
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from django.views import View
 
 from utils import auth
 
+INVISIBLE_LIMIT = 2
+INVISIBLE_DURATION = timedelta(hours=12).total_seconds()
+BEIJING = ZoneInfo('Asia/Shanghai')
+
+
+def invisible_starts(preferences):
+    if '_invisible_starts' in preferences:
+        return preferences['_invisible_starts']
+    legacy_heartbeat = preferences.get('_invisible_heartbeat')
+    return [legacy_heartbeat] if preferences.get('presence_mode') == 'invisible' and legacy_heartbeat is not None else []
+
+
+def invisible_until(preferences):
+    starts = invisible_starts(preferences)
+    if preferences.get('presence_mode') == 'invisible' and starts:
+        return starts[-1] + INVISIBLE_DURATION
+    return 0
+
+
+def effective_presence_mode(preferences, now):
+    mode = preferences.get('presence_mode', 'online')
+    return 'online' if mode == 'invisible' and invisible_until(preferences) <= now.timestamp() else mode
+
+
+def invisible_quota(preferences, now):
+    local_midnight = now.astimezone(BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
+    week_start = local_midnight - timedelta(days=local_midnight.weekday())
+    starts_at = week_start.timestamp()
+    resets_at = (week_start + timedelta(days=7)).timestamp()
+    used = sum(starts_at <= started < resets_at for started in invisible_starts(preferences))
+    expires_at = invisible_until(preferences)
+    return {
+        'remaining': max(0, INVISIBLE_LIMIT - used),
+        'resets_at': resets_at,
+        'expires_at': expires_at if expires_at > now.timestamp() else None,
+    }
+
 
 def public_presence(user, now=None):
     now = now or timezone.now()
     preferences = user.interface_preferences or {}
-    mode = preferences.get('presence_mode', 'online')
+    mode = effective_presence_mode(preferences, now)
     if mode == 'invisible' or not user.is_alive_at(now):
         status = 'offline'
     elif mode == 'busy' or (mode == 'auto' and preferences.get('_chronelle_busy_until', 0) > now.timestamp()):
@@ -27,7 +64,7 @@ def friend_presence(user, viewer):
     preferences = user.interface_preferences or {}
     result = public_presence(user, now)
     heartbeat = user.last_heartbeat.timestamp()
-    if preferences.get('presence_mode') == 'invisible':
+    if effective_presence_mode(preferences, now) == 'invisible':
         heartbeat = preferences.get('_invisible_heartbeat', 0)
     exact = viewer is not None and (
         viewer.pk == user.pk or (viewer.is_official and viewer.space_id == user.space_id)

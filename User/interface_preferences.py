@@ -8,7 +8,7 @@ from django.utils import timezone
 from django.views import View
 
 from User.models import User
-from User.presence import chronelle_bound
+from User.presence import INVISIBLE_LIMIT, chronelle_bound, effective_presence_mode, invisible_quota, invisible_starts
 from utils import auth
 
 CHOICES = {
@@ -43,11 +43,14 @@ def valid_setting(key, value):
     return False
 
 
-def snapshot(user):
-    preferences = {key: value for key, value in (user.interface_preferences or {}).items()
-                   if not key.startswith('_')}
+def snapshot(user, now=None):
+    now = now or timezone.now()
+    saved = user.interface_preferences or {}
+    preferences = {key: value for key, value in saved.items() if not key.startswith('_')}
     revision = preferences.pop('revision', 0)
-    return {'values': preferences, 'revision': revision}
+    if 'presence_mode' in saved:
+        preferences['presence_mode'] = effective_presence_mode(saved, now)
+    return {'values': preferences, 'revision': revision, 'invisible': invisible_quota(saved, now)}
 
 
 class InterfacePreferencesView(View):
@@ -75,21 +78,31 @@ class InterfacePreferencesView(View):
 
         with transaction.atomic():
             user = User.objects.select_for_update().get(pk=request.user.pk)
+            now = timezone.now()
             saved = user.interface_preferences or {}
             updated = dict(saved)
+            previous_mode = effective_presence_mode(saved, now)
+            if saved.get('presence_mode') == 'invisible':
+                updated.setdefault('_invisible_starts', invisible_starts(saved))
+                if previous_mode == 'online':
+                    updated['presence_mode'] = 'online'
+                    updated.pop('_invisible_heartbeat', None)
             for key, value in changes.items():
                 if key == 'seen_theme_tokens':
                     updated[key] = list(dict.fromkeys([*saved.get(key, []), *value]))[-MAX_SEEN:]
                 elif operation == 'patch' or key not in saved:
                     updated[key] = value
-            if updated.get('presence_mode', 'online') != saved.get('presence_mode', 'online'):
+            if updated.get('presence_mode', 'online') != previous_mode:
                 updated.pop('_presence_refresh_at', None)
                 updated.pop('_chronelle_busy_until', None)
                 updated.pop('_invisible_heartbeat', None)
                 if updated.get('presence_mode') == 'invisible':
-                    updated['_invisible_heartbeat'] = min(user.last_heartbeat, timezone.now()).timestamp()
+                    if not invisible_quota(saved, now)['remaining']:
+                        return JsonResponse({'identifier': 'PRESENCE@WEEKLY_LIMIT'}, status=429)
+                    updated['_invisible_starts'] = [*invisible_starts(saved), now.timestamp()][-INVISIBLE_LIMIT:]
+                    updated['_invisible_heartbeat'] = min(user.last_heartbeat, now).timestamp()
             if updated != saved:
                 updated['revision'] = saved.get('revision', 0) + 1
                 user.interface_preferences = updated
                 user.save(update_fields=['interface_preferences'])
-            return snapshot(user)
+            return snapshot(user, now)

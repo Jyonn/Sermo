@@ -935,7 +935,8 @@ class User(models.Model):
             was_alive = locked.is_alive_at(now)
             User.objects.filter(id=self.id).update(last_heartbeat=now)
         self.last_heartbeat = now
-        if not was_alive and (locked.interface_preferences or {}).get('presence_mode') != 'invisible':
+        from User.presence import effective_presence_mode
+        if not was_alive and effective_presence_mode(locked.interface_preferences or {}, now) != 'invisible':
             from Chat.models import ChatUserPreference
             ChatUserPreference.emit_peer_online_events(self)
 
