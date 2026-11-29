@@ -867,7 +867,10 @@ class Message(models.Model):
         if chat.has_active_member(user):
             chat.require_user_message_allowed(user)
             if is_anonymous and (
-                not chat.group or chat.purpose != ChatPurposeChoice.NORMAL or message_type != MessageTypeChoice.TEXT
+                not chat.group or chat.purpose != ChatPurposeChoice.NORMAL or message_type not in {
+                    MessageTypeChoice.TEXT, MessageTypeChoice.STICKER, MessageTypeChoice.IMAGE,
+                    MessageTypeChoice.LOCATION, MessageTypeChoice.FILE,
+                }
             ):
                 raise MessageErrors.ANONYMOUS_GROUP_TEXT_ONLY
             if chat.submission:
@@ -1062,8 +1065,9 @@ class Message(models.Model):
                 from Chat.models import ChatMessageMention
                 token_user_ids = cls.mention_user_ids_from_content(message.content)
                 ChatMessageMention.record(message, token_user_ids or mention_user_ids)
-            from Activity.record_shop import decorate_message
-            decorate_message(message)
+            if not message.is_anonymous:
+                from Activity.record_shop import decorate_message
+                decorate_message(message)
             MessageEvent.record_created(message)
             return message
         raise MessageErrors.NOT_A_MEMBER

@@ -7,9 +7,10 @@ from django.test import TestCase
 from django.utils import timezone
 
 from Chat.models import Chat, ChatMember, ChatMemberRoleChoice, ChatMemberStatusChoice, ChatPurposeChoice, ChatReadState, ChatTypeChoice, ChatUserPreference, SubmissionInvite, SubmissionInviteStatusChoice, SubmissionMemberRoleChoice, SubmissionStatusChoice
-from Message.models import ForwardBundle, Message, MessageEvent, MessageTypeChoice, PinnedMessage
+from Message.models import ForwardBundle, MediaAsset, MediaResource, Message, MessageEvent, MessageTypeChoice, PinnedMessage
 from Space.models import Space, SpaceOperator
-from User.models import NotificationEvent, User, UserStateEvent, UserStateEventKindChoice
+from Sticker.models import StickerAsset
+from User.models import AnonymousPersona, NotificationEvent, User, UserStateEvent, UserStateEventKindChoice
 from utils import auth
 
 
@@ -524,10 +525,53 @@ class ChatNotificationPreferenceTests(TestCase):
         self.assertTrue(message.is_deleted)
         self.assertFalse(Message.objects.filter(chat=self.chat, type=MessageTypeChoice.SYSTEM).exists())
 
-    def test_anonymous_group_message_rejects_media(self):
+    def test_anonymous_group_message_keeps_media_and_locations_under_the_same_identity(self):
+        lease = self.client.post('/users/me/anonymous-identity', {'chat_id': self.chat.id}, content_type='application/json',
+                                 **self.authorization(self.sender)).json()['body']
+        media = {}
+        for name, kind in [('camera.jpg', MediaAsset.KIND_IMAGE), ('notes.pdf', MediaAsset.KIND_FILE)]:
+            asset = MediaAsset.objects.create(source_key=name, source_uri=f'https://example.test/{name}',
+                                             kind=kind, status=MediaAsset.STATUS_READY, file_size=1024)
+            media[kind] = MediaResource.acquire(self.sender, asset, kind, name)
+        sticker = StickerAsset.objects.create(content_hash='a' * 64, storage_key='test-sticker.png', pixel_width=80, pixel_height=80)
+        requests = [
+            (MessageTypeChoice.STICKER, json.dumps({'asset_id': sticker.pk}), None, 'sticker'),
+            (MessageTypeChoice.IMAGE, '', media[MediaAsset.KIND_IMAGE].pk, 'image'),
+            (MessageTypeChoice.LOCATION, json.dumps({'latitude': 30, 'longitude': 120, 'address': 'Test park'}), None, 'location'),
+            (MessageTypeChoice.FILE, '', media[MediaAsset.KIND_FILE].pk, 'file'),
+        ]
+        url = f'/messages/?chat_id={self.chat.id}'
+        message_ids = []
+        with patch.object(User, 'require_capability') as require:
+            for kind, content, resource_id, payload_kind in requests:
+                with self.subTest(kind=kind):
+                    response = self.client.post(
+                        url, dict(type=kind, content=content, resource_id=resource_id, anonymous=1, anonymous_token=lease['token']),
+                        content_type='application/json', **self.authorization(self.sender),
+                    )
+                    self.assertEqual(response.status_code, 200, response.content)
+                    row = response.json()['body']
+                    message_ids.append(row['message_id'])
+                    self.assertEqual(row['payload']['kind'], payload_kind)
+                    self.assertEqual(row['user']['anonymous_persona'], lease['persona'])
+                    self.assertEqual(row['user']['user_id'], 0)
+                    self.assertTrue(row['is_mine'])
+                    self.assertNotIn('source_user', row['payload'])
+            for capability in ('image', 'file', 'sticker', 'location'):
+                require.assert_any_call(f'chat.message.send.{capability}')
+        inbox = self.client.get(url + '&limit=10', **self.authorization(self.recipient)).json()['body']
+        self.assertEqual(len(inbox), 4)
+        for row in inbox:
+            self.assertIn(row['message_id'], message_ids)
+            self.assertEqual(row['user']['anonymous_persona'], lease['persona'])
+            self.assertFalse(row['is_mine'])
+        self.assertEqual(NotificationEvent.objects.filter(user=self.recipient, payload__chat_id=self.chat.id,
+                                                          actor__isnull=True, payload__anonymous_actor=True).count(), 4)
+
+    def test_anonymous_group_message_rejects_unsupported_types(self):
         response = self.client.post(
             f'/messages/?chat_id={self.chat.id}',
-            data=dict(type=MessageTypeChoice.IMAGE, content='some-image', anonymous=1),
+            data=dict(type=MessageTypeChoice.VIDEO, content='some-video', anonymous=1),
             content_type='application/json',
             **self.authorization(self.sender),
         )
@@ -538,8 +582,8 @@ class ChatNotificationPreferenceTests(TestCase):
         endpoint = '/users/me/anonymous-identity'
         send_url = f'/messages/?chat_id={self.chat.id}'
 
-        def issue(user):
-            response = self.client.post(endpoint, {'chat_id': self.chat.id}, content_type='application/json',
+        def issue(user, **options):
+            response = self.client.post(endpoint, {'chat_id': self.chat.id, **options}, content_type='application/json',
                                         **self.authorization(user))
             self.assertEqual(response.status_code, 200, response.content)
             return response.json()['body']
@@ -562,7 +606,17 @@ class ChatNotificationPreferenceTests(TestCase):
         self.assertEqual(discarded.status_code, 200, discarded.content)
         late = self.client.post(send_url, body, content_type='application/json', **self.authorization(self.sender))
         self.assertEqual(late.status_code, 403)
-        self.assertNotEqual(issue(self.sender)['persona']['id'], sender['persona']['id'])
+        AnonymousPersona.objects.filter(user=self.sender, scope='chat', target_id=self.chat.id).update(expires_at=timezone.now())
+        restored = issue(self.sender)
+        self.assertEqual(restored['persona'], sender['persona'])
+        self.assertNotEqual(restored['token'], sender['token'])
+        replacement = issue(self.sender, rotate=1)
+        self.assertNotIn(replacement['persona']['id'], (sender['persona']['id'], recipient['persona']['id']))
+        stale = self.client.post(send_url, {**body, 'anonymous_token': restored['token']}, content_type='application/json',
+                                 **self.authorization(self.sender))
+        self.assertEqual(stale.status_code, 403)
+        self.assertEqual(issue(self.sender)['persona'], replacement['persona'])
+        self.assertEqual(Message.objects.get(pk=sent.json()['body']['message_id']).appearance['anonymous_persona'], sender['persona'])
 
     def test_muted_group_suppresses_external_notification_but_keeps_unread(self):
         preference_response = self.client.post(

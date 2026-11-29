@@ -38,24 +38,34 @@ def public_persona(slot):
 
 
 @transaction.atomic
-def issue_persona(user, scope, target_id):
+def issue_persona(user, scope, target_id, *, rotate=False):
     # The space row serializes reservations across workers without exposing any account identifiers.
     Space.objects.select_for_update().only('id').get(pk=user.space_id)
     now = timezone.now()
     candidates = AnonymousPersona.objects.filter(scope=scope, target_id=target_id, user__space_id=user.space_id)
     previous = candidates.filter(user=user).first()
-    active_slots = set(candidates.filter(expires_at__gt=now).values_list('slot', flat=True))
-    available = set(range(len(ADJECTIVES) * len(NOUNS))) - active_slots
-    if previous:
-        available.discard(previous.slot)
-    if not available:
-        raise UserErrors.ANONYMOUS_PERSONA_UNAVAILABLE
-    active_hues = [hue_for(slot) for slot in active_slots]
-    distinct_hues = [
-        slot for slot in sorted(available)
-        if all(min(abs(hue_for(slot) - hue), 360 - abs(hue_for(slot) - hue)) >= 26 for hue in active_hues)
-    ]
-    slot = secrets.choice(distinct_hues or sorted(available))
+    reserved = candidates.exclude(user=user)
+    if scope == 'chat':
+        from Chat.models import ChatMember, ChatMemberStatusChoice
+        members = ChatMember.objects.filter(chat_id=target_id, status=ChatMemberStatusChoice.ACTIVE, user__is_deleted=False)
+        reserved = reserved.filter(user_id__in=members.values('user_id'))
+    else:
+        reserved = reserved.filter(expires_at__gt=now)
+    reserved_slots = set(reserved.values_list('slot', flat=True))
+    if scope == 'chat' and not rotate and previous and previous.slot not in reserved_slots:
+        slot = previous.slot
+    else:
+        available = set(range(len(ADJECTIVES) * len(NOUNS))) - reserved_slots
+        if previous:
+            available.discard(previous.slot)
+        if not available:
+            raise UserErrors.ANONYMOUS_PERSONA_UNAVAILABLE
+        hues = [hue_for(slot) for slot in reserved_slots]
+        distinct = [
+            slot for slot in sorted(available)
+            if all(min(abs(hue_for(slot) - hue), 360 - abs(hue_for(slot) - hue)) >= 26 for hue in hues)
+        ]
+        slot = secrets.choice(distinct or sorted(available))
     row, _ = AnonymousPersona.objects.update_or_create(
         user=user, scope=scope, target_id=target_id,
         defaults=dict(slot=slot, token=secrets.token_urlsafe(24), expires_at=now + LIFETIME, active=True),
@@ -65,7 +75,11 @@ def issue_persona(user, scope, target_id):
 
 def resolve_persona(user, scope, target_id, token):
     if not token:
-        # A send from an older client still receives a fresh, single-use public identity.
+        # Older clients can reuse a group nickname without replacing an active token.
+        if scope == 'chat':
+            previous = AnonymousPersona.objects.filter(user=user, scope=scope, target_id=target_id).only('slot').first()
+            if previous:
+                return public_persona(previous.slot)
         issued = issue_persona(user, scope, target_id)
         discard_persona(user, issued['token'])
         return issued['persona']

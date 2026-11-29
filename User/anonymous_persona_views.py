@@ -11,11 +11,12 @@ from utils import auth
 
 chat_target = Validator('chat_id').to(int).null().default(None)
 statement_target = Validator('statement_id').to(int).null().default(None)
+rotate_identity = Validator('rotate').to(int).bool(lambda value: value in (0, 1)).default(0)
 
 
 class AnonymousPersonaView(View):
     @auth.require_user
-    @analyse.json(chat_target, statement_target)
+    @analyse.json(chat_target, statement_target, rotate_identity)
     def post(self, request):
         user = request.user
         chat_id = request.json.chat_id
@@ -30,7 +31,7 @@ class AnonymousPersonaView(View):
             user.space.require_group_send_allowed(user)
             chat.require_user_message_allowed(user)
             user.require_capability('chat.message.send.text')
-            return issue_persona(user, 'chat', chat.id)
+            return issue_persona(user, 'chat', chat.id, rotate=bool(request.json.rotate))
         user.space.require_square_enabled()
         StatementComment.statement_for_user(user, statement_id)
         SquareMute.require_can_participate(user)
