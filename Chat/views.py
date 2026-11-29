@@ -25,7 +25,7 @@ class ChatListView(View):
             data['submission_role'] = chat.submission_record.role_for(user)
         last_message = Message.latest_preview_for_user(chat, user)
         if last_message is not None:
-            data['last_message'] = last_message.jsonl(request=request)
+            data['last_message'] = last_message.jsonl(request=request, include_audio_transcript=True)
             data['last_chat_at'] = last_message.created_at.timestamp()
         else:
             data['last_message'] = None

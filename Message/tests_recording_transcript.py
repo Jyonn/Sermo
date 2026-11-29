@@ -24,6 +24,7 @@ class RecordingResultTests(TestCase):
         }), content_type='application/json', **audio_fixture.MessageAudioTranscriptTests.authorization(self.peer))
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(AudioTranscript.objects.get(asset=asset).text, '发送时保存的实时结果')
+        self.assertEqual(response.json()['body']['payload']['audio_transcript']['text'], '发送时保存的实时结果')
 
     def test_new_proof_cannot_initialize_a_forwarded_untranscribed_asset(self):
         resource = self.message.media_resource.clone_for(self.user)

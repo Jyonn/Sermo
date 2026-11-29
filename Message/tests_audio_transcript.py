@@ -5,7 +5,7 @@ from django.test import SimpleTestCase, TestCase
 
 from Chat.models import Chat
 from Friendship.models import Friendship
-from Message.models import AudioTranscript, AudioTranscriptStatusChoice, MediaAsset, MediaResource, Message, MessageTypeChoice
+from Message.models import AudioTranscript, AudioTranscriptStatusChoice, MediaAsset, MediaResource, Message, MessageEvent, MessageTypeChoice, MessageUserState
 from Space.models import Space
 from User.models import User
 from utils import auth
@@ -106,6 +106,38 @@ class MessageAudioTranscriptTests(TestCase):
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(response.json()['body']['status'], 'none')
         self.assertFalse(AudioTranscript.objects.filter(asset=self.message.media_resource.asset).exists())
+
+    @patch('Message.views.transcribe_short_audio')
+    def test_list_history_and_sync_ship_ready_transcript_only_to_visible_viewers(self, transcribe):
+        asset = self.message.media_resource.asset
+        transcript = AudioTranscript.objects.create(asset=asset, status=AudioTranscriptStatusChoice.PROCESSING, text='未完成的内容')
+        member = self.authorization(self.user)
+        history_url = f'/messages/?chat_id={self.chat.id}&limit=10'
+        history = self.client.get(history_url, **member).json()['body']
+        self.assertNotIn('audio_transcript', history[0]['payload'])
+        transcript.mark_ready('约在明天下午。', request_id='private-provider-key')
+        MessageEvent.record_created(self.message)
+
+        def latest_chat(user_headers):
+            rows = self.client.get('/chats/', **user_headers).json()['body']
+            return next((row for row in rows if row['chat_id'] == self.chat.id), None)
+
+        history = self.client.get(history_url, **member).json()['body']
+        sync = self.client.get('/messages/sync-v2?after=0&limit=10', **member).json()['body']
+        sync_message = next(row['message'] for row in sync['events'] if row['message_id'] == self.message.id)
+        for message in (latest_chat(member)['last_message'], history[0], sync_message):
+            self.assertEqual(message['payload']['audio_transcript'], {
+                'status': 'ready', 'text': '约在明天下午。', 'cached': True,
+            })
+        self.assertIsNone(latest_chat(self.authorization(self.outsider)))
+        refused = self.client.get(history_url, **self.authorization(self.outsider))
+        self.assertEqual(refused.status_code, 400)
+        self.assertNotContains(refused, '约在明天下午。', status_code=400)
+        MessageUserState.objects.create(message=self.message, user=self.user)
+        self.assertIsNone(latest_chat(member)['last_message'])
+        hidden_sync = self.client.get('/messages/sync-v2?after=0&limit=10', **member).json()['body']
+        self.assertFalse(any(row.get('message') for row in hidden_sync['events'] if row['message_id'] == self.message.id))
+        transcribe.assert_not_called()
 
     @patch('Message.views.sign_private_download_url', return_value='https://signed.example.com/audio.m4a')
     @patch('Message.views.transcribe_short_audio', return_value=('转发后仍然复用。', 'request-forward'))

@@ -1204,7 +1204,9 @@ class Message(models.Model):
     @classmethod
     def latest_preview_for_user(cls, chat: Chat, user: User = None):
         queryset = cls.visible_for_user(chat, user) if user is not None else cls.visible_in_chat(chat)
-        return queryset.exclude(type=MessageTypeChoice.SYSTEM).order_by('-created_at').first()
+        return queryset.exclude(type=MessageTypeChoice.SYSTEM).select_related(
+            'media_resource__asset__audio_transcript',
+        ).order_by('-created_at').first()
 
     def system_message_text(self, viewer: User = None, *, tokenize=False):
         payload = self._parse_payload(self.content)
@@ -1937,7 +1939,7 @@ class Message(models.Model):
         source_uri = self.source_media_uri()
         return urlparse(source_uri).path.lstrip('/') if source_uri else ''
 
-    def jsonl(self, request: HttpRequest = None, include_deleted: bool = False):
+    def jsonl(self, request: HttpRequest = None, include_deleted: bool = False, *, include_audio_transcript=False):
         viewer = self._viewer_from_request(request)
         is_mine = bool(viewer and viewer.pk == self.user_id)
         content = self.system_message_text(viewer) if self.type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.OFFICIAL_NOTICE) else self.preview_text()
@@ -1959,6 +1961,11 @@ class Message(models.Model):
             payload['is_mine'] = is_mine
         if include_deleted:
             payload['is_deleted'] = self.is_deleted
+        if include_audio_transcript and viewer is not None and not self.is_deleted and self.type == MessageTypeChoice.AUDIO and self.media_resource_id:
+            asset = self.media_resource.asset
+            transcript = getattr(asset, 'audio_transcript', None) if asset.kind == MediaAsset.KIND_AUDIO else None
+            if transcript is not None and transcript.status == AudioTranscriptStatusChoice.READY:
+                payload['payload']['audio_transcript'] = transcript.jsonl(cached=True)
         if not self.is_deleted and not self.is_anonymous and self.appearance.get('record_shop'):
             payload['record_shop'] = self.appearance['record_shop']
         return payload
@@ -1971,22 +1978,26 @@ class Message(models.Model):
             raise MessageErrors.NOT_EXISTS
 
     @classmethod
-    def latest(cls, chat: Chat, limit: int, request: HttpRequest = None, user: User = None):
+    def _history_queryset(cls, chat, user):
         queryset = cls.visible_for_user(chat, user) if user is not None else cls.visible_in_chat(chat)
-        messages = queryset.select_related('user', 'reply_to', 'reply_to__user', 'media_resource__asset', 'forward_bundle').prefetch_related('chat_mentions__user', 'forward_bundle__items__media_resource__asset').order_by('-id')[:limit]
-        return [message.jsonl(request=request) for message in messages]
+        return queryset.select_related(
+            'user', 'reply_to', 'reply_to__user', 'media_resource__asset__audio_transcript', 'forward_bundle',
+        ).prefetch_related('chat_mentions__user', 'forward_bundle__items__media_resource__asset')
+
+    @classmethod
+    def latest(cls, chat: Chat, limit: int, request: HttpRequest = None, user: User = None):
+        messages = cls._history_queryset(chat, user).order_by('-id')[:limit]
+        return [message.jsonl(request=request, include_audio_transcript=user is not None) for message in messages]
 
     @classmethod
     def older(cls, chat: Chat, message_id, limit: int, request: HttpRequest = None, user: User = None):
-        queryset = cls.visible_for_user(chat, user) if user is not None else cls.visible_in_chat(chat)
-        messages = queryset.select_related('user', 'reply_to', 'reply_to__user', 'media_resource__asset', 'forward_bundle').prefetch_related('chat_mentions__user', 'forward_bundle__items__media_resource__asset').filter(id__lt=message_id).order_by('-id')[:limit]
-        return [message.jsonl(request=request) for message in messages]
+        messages = cls._history_queryset(chat, user).filter(id__lt=message_id).order_by('-id')[:limit]
+        return [message.jsonl(request=request, include_audio_transcript=user is not None) for message in messages]
 
     @classmethod
     def newer(cls, chat: Chat, message_id, limit: int, request: HttpRequest = None, user: User = None):
-        queryset = cls.visible_for_user(chat, user) if user is not None else cls.visible_in_chat(chat)
-        messages = queryset.select_related('user', 'reply_to', 'reply_to__user', 'media_resource__asset', 'forward_bundle').prefetch_related('chat_mentions__user', 'forward_bundle__items__media_resource__asset').filter(id__gt=message_id).order_by('id')[:limit]
-        return [message.jsonl(request=request) for message in messages]
+        messages = cls._history_queryset(chat, user).filter(id__gt=message_id).order_by('id')[:limit]
+        return [message.jsonl(request=request, include_audio_transcript=user is not None) for message in messages]
 
     @classmethod
     def search(cls, chat: Chat, user: User, keyword=None, message_type=None, before=None, limit=30, request=None):
@@ -2352,7 +2363,8 @@ class MessageEvent(models.Model):
 
         rows = list(
             cls.visible_for_user(user)
-            .select_related('chat', 'message', 'message__user', 'message__reply_to', 'message__reply_to__user')
+            .select_related('chat', 'message', 'message__user', 'message__reply_to', 'message__reply_to__user',
+                            'message__media_resource__asset__audio_transcript')
             .prefetch_related('message__chat_mentions__user')
             .filter(id__gt=after)
             .order_by('id')[:limit + 1]
@@ -2383,7 +2395,7 @@ class MessageEvent(models.Model):
             event = dict(event_id=row.id, type=names[row.type], chat_id=row.chat_id, message_id=row.message_id)
             if row.type in (MessageEventTypeChoice.CREATED, MessageEventTypeChoice.RESTORED, MessageEventTypeChoice.RELEASED, MessageEventTypeChoice.UPDATED) and not row.message.is_deleted:
                 if row.message_id in visible_created_message_ids and not MessageUserState.objects.filter(message=row.message, user=user).exists():
-                    event['message'] = row.message.jsonl(request=request)
+                    event['message'] = row.message.jsonl(request=request, include_audio_transcript=True)
                     event['message']['mentioned_me'] = row.message.chat_mentions.filter(user=user).exists()
             events.append(event)
 

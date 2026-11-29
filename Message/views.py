@@ -10,7 +10,7 @@ from Chat.models import Chat, SubmissionStatusChoice
 from Chat.validators import ChatErrors
 from Message.aliyun_transcription import transcribe_short_audio
 from Message.recording_transcript import attach as attach_recording_transcript
-from Message.models import AudioTranscript, AudioTranscriptStatusChoice, ForwardBundle, LinkPreview, MediaAsset, MediaResource, Message, MessageEvent, MessageHistoryRecovery, MessageTypeChoice, PinnedMessage
+from Message.models import AudioTranscript, AudioTranscriptStatusChoice, ForwardBundle, LinkPreview, MediaAsset, MediaResource, Message, MessageEvent, MessageEventTypeChoice, MessageHistoryRecovery, MessageTypeChoice, PinnedMessage
 from Message.params import MessageParams
 from Message.models import MessageUserState
 from utils.content_safety import ContentSafetyScene, check_user_text
@@ -118,7 +118,7 @@ class MessageView(View):
             attach_recording_transcript(message, request.user, request.json.live_transcript_receipt)
             if getattr(message, '_was_created', True) and not message.chat.submission:
                 NotificationEvent.emit_message_notifications(message, actor=request.user)
-        return message.jsonl(request=request)
+        return message.jsonl(request=request, include_audio_transcript=True)
 
     @auth.require_user
     @analyse.query(MessageParams.message_id, MessageParams.delete_scope)
@@ -645,7 +645,10 @@ class MessageAudioTranscriptView(View):
         except Exception as err:
             transcript.mark_failed(err)
         else:
-            transcript.mark_ready(text, request_id=request_id)
+            with transaction.atomic():
+                transcript.mark_ready(text, request_id=request_id)
+                MessageEvent.objects.create(message=message, chat=message.chat, actor=request.user,
+                                            type=MessageEventTypeChoice.UPDATED)
         return transcript.jsonl()
 
 
