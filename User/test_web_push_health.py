@@ -67,6 +67,22 @@ class WebPushHealthTests(TestCase):
         self.assertEqual(self.delivery.status, NotificationDeliveryStatusChoice.SENT)
         send.assert_called_once()
 
+    @patch('utils.webpush.send_web_push')
+    def test_system_web_push_uses_strict_interval_at_event_creation(self, send):
+        for elapsed, expected in (
+            (timedelta(seconds=5), NotificationDeliveryStatusChoice.SKIPPED),
+            (timedelta(seconds=5, milliseconds=1), NotificationDeliveryStatusChoice.SENT),
+        ):
+            with self.subTest(elapsed=elapsed):
+                event = NotificationEvent.emit_system_event(self.user, self.other, {'kind': 'friend_request'})
+                event.created_at = timezone.now() - timedelta(minutes=10)
+                event.save(update_fields=['created_at'])
+                User.objects.filter(pk=self.user.pk).update(last_heartbeat=event.created_at - elapsed)
+                delivery, _created = NotificationDelivery.get_or_create_for_route(event, 0, web_subscription=self.subscription)
+                delivery._attempt_send_web()
+                self.assertEqual(delivery.status, expected)
+        send.assert_called_once()
+
     def test_terminal_failure_invalidates_all_accounts_for_the_endpoint_only(self):
         shared=self.bind(self.other);different=self.bind(self.other,'https://push.example.test/other')
         response=Response();response.status_code=410;response._content=b'Gone'

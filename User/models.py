@@ -7,6 +7,7 @@ import re
 import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from functools import cached_property
 from urllib.parse import urlparse
 
 from notificator import NotificatorAPIError
@@ -209,6 +210,7 @@ class BirthdayLetter(models.Model):
 
 
 class User(models.Model):
+    HEARTBEAT_INTERVAL = datetime.timedelta(seconds=5)
     normalizers = UserNormalizers
     validators = UserValidator
     vldt = UserValidator
@@ -927,9 +929,9 @@ class User(models.Model):
         return bool((self.password or '').strip())
 
     def heartbeat(self):
-        now = timezone.now()
         with transaction.atomic():
             locked = User.objects.select_for_update().get(id=self.id)
+            now = timezone.now()
             was_alive = locked.is_alive_at(now)
             User.objects.filter(id=self.id).update(last_heartbeat=now)
         self.last_heartbeat = now
@@ -2950,6 +2952,19 @@ class NotificationEvent(models.Model):
     def _dictify_created_at(self):
         return self.created_at.timestamp()
 
+    @cached_property
+    def instant_push_created_at(self):
+        message_id = (self.payload or {}).get('message_id')
+        if message_id and self.event_type in (
+            NotificationEventTypeChoice.DIRECT_MESSAGE,
+            NotificationEventTypeChoice.GROUP_MESSAGE,
+        ):
+            from Message.models import Message
+            created_at = Message.objects.filter(pk=message_id).values_list('created_at', flat=True).first()
+            if created_at is not None:
+                return created_at
+        return self.created_at
+
     def topic(self):
         payload = self.payload or {}
         category=payload.get('notification_category')
@@ -3643,17 +3658,19 @@ class NotificationDelivery(models.Model):
         return True
 
     @staticmethod
-    def _recipient_online_for_push(event):
+    def _recipient_active_at_message_time(event):
+        # Live incoming calls use a separate, expiring signaling flow.
         if (event.payload or {}).get('kind') == 'voice_call':
             return False
-        # A queued event can carry a user snapshot from before the latest heartbeat.
+        cutoff = event.instant_push_created_at - User.HEARTBEAT_INTERVAL
+        # Read the latest heartbeat even if the event was queued with an older user snapshot.
         return User.objects.filter(
             pk=event.user_id,
-            last_heartbeat__gt=User.online_heartbeat_cutoff(timezone.now()),
+            last_heartbeat__gte=cutoff,
         ).exists()
 
     def _skip_online_push(self):
-        if not self._recipient_online_for_push(self.event):
+        if not self._recipient_active_at_message_time(self.event):
             return False
         self.status = NotificationDeliveryStatusChoice.SKIPPED
         self.detail = 'recipient_online'
@@ -3724,7 +3741,7 @@ class NotificationDelivery(models.Model):
             or not pref.enabled
             or not cls._channel_available(event.user, UserNotificationChoice.BARK)
             or not NotificationTopicPreference.is_enabled_for_event(event, UserNotificationChoice.BARK)
-            or cls._recipient_online_for_push(event)
+            or cls._recipient_active_at_message_time(event)
         ):
             return []
         deliveries = []

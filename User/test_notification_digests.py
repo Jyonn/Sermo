@@ -421,6 +421,23 @@ class NotificationDigestTests(TestCase):
         self.assertFalse(NotificationDelivery.objects.filter(channel=UserNotificationChoice.BARK).exists())
 
     @patch('User.models.notificator.bark')
+    def test_bark_compares_heartbeat_to_original_message_time(self, bark):
+        self.enable_bark()
+        message = self.create_notified_message('message with delayed notification')
+        event = NotificationEvent.objects.get(user=self.recipient, payload__message_id=message.id)
+        message.created_at = event.created_at - timedelta(seconds=10)
+        message.save(update_fields=['created_at'])
+        cutoff = message.created_at - timedelta(seconds=5)
+
+        User.objects.filter(pk=self.recipient.pk).update(last_heartbeat=cutoff)
+        self.assertEqual(NotificationDelivery.enqueue_instant_for_event(event), [])
+        bark.assert_not_called()
+
+        User.objects.filter(pk=self.recipient.pk).update(last_heartbeat=cutoff - timedelta(milliseconds=1))
+        self.assertEqual(len(NotificationDelivery.enqueue_instant_for_event(event)), 1)
+        bark.assert_called_once()
+
+    @patch('User.models.notificator.bark')
     def test_bark_skips_if_the_recipient_comes_online_after_enqueueing(self, bark):
         pref = self.enable_bark()
         event = NotificationEvent.emit_system_event(self.recipient, self.sender, {'kind': 'friend_request'})
