@@ -23,7 +23,13 @@ class FrontendDeployment(models.Model):
 
 class PlatformAdminSecurity(models.Model):
     singleton_key = models.CharField(max_length=16, unique=True, default='primary')
+    password_hash = models.CharField(max_length=256, blank=True)
+    login_challenge_hash = models.CharField(max_length=64, blank=True)
+    login_window = models.DateTimeField(null=True)
+    login_attempts = models.PositiveSmallIntegerField(default=0)
+    auth_epoch = models.PositiveIntegerField(default=1)
     totp_secret = models.CharField(max_length=64, blank=True, default='')
+    totp_last_counter = models.BigIntegerField(default=-1)
     mfa_enabled = models.BooleanField(default=False)
     recovery_code_hashes = models.JSONField(default=list, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -39,20 +45,25 @@ class PlatformAdminSecurity(models.Model):
 
     @staticmethod
     def verify_totp(secret, code, at=None):
-        normalized = ''.join(character for character in str(code or '') if character.isdigit())
-        if len(normalized) != 6 or not secret:
-            return False
+        return PlatformAdminSecurity.totp_counter(secret, code, at=at) is not None
+
+    @staticmethod
+    def totp_counter(secret, code, after=-1, at=None):
+        if not isinstance(code, str) or not code.isascii() or not code.isdecimal() or len(code) != 6 or not secret:
+            return None
         timestamp = int((at or timezone.now()).timestamp())
         padded = secret + '=' * ((8 - len(secret) % 8) % 8)
         key = b32decode(padded, casefold=True)
         for offset in (-1, 0, 1):
             counter = (timestamp // 30) + offset
+            if counter <= after:
+                continue
             digest = hmac.new(key, counter.to_bytes(8, 'big'), hashlib.sha1).digest()
             index = digest[-1] & 0x0F
             value = (int.from_bytes(digest[index:index + 4], 'big') & 0x7FFFFFFF) % 1_000_000
-            if hmac.compare_digest(f'{value:06d}', normalized):
-                return True
-        return False
+            if hmac.compare_digest(f'{value:06d}', code):
+                return counter
+        return None
 
     @staticmethod
     def hash_recovery_code(code):

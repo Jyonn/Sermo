@@ -6,6 +6,7 @@ from urllib.parse import quote
 import requests
 from django.db import transaction
 from django.db.models import Count, Prefetch, Q
+from django.http import JsonResponse
 from django.utils import timezone
 from django.views import View
 from smartdjango import OK
@@ -15,6 +16,7 @@ from Config.models import CI, Config
 from Friendship.models import Friendship, FriendshipStatusChoice
 from Message.flash_images import private_response, read_photo
 from Message.models import FlashImage, Message, MessageTypeChoice
+from PlatformAdmin import admin_credentials as credentials
 from PlatformAdmin.models import (
     PlatformAdminEmailCode,
     PlatformAdminEmailReviewRecord,
@@ -124,16 +126,15 @@ class EmailCodeView(View):
         with transaction.atomic():
             security = PlatformAdminSecurity.primary()
             security = PlatformAdminSecurity.objects.select_for_update().get(id=security.id)
-            if security.mfa_enabled:
-                _audit(request, 'auth.mfa_requested', summary='平台管理员进入 MFA 验证')
-                return dict(mfa_required=True, masked_email=_mask_email(email))
+            if credentials.has_password(security):
+                return dict(expires_in=600, masked_email=_mask_email(email))
             now = timezone.now()
             recent = PlatformAdminEmailCode.objects.filter(
                 email=email,
                 created_at__gte=now - datetime.timedelta(seconds=45),
             ).exists()
             if recent:
-                return dict(expires_in=600, masked_email=_mask_email(email), mfa_required=False)
+                return dict(expires_in=600, masked_email=_mask_email(email))
             code = f'{secrets.randbelow(1_000_000):06d}'
             PlatformAdminEmailCode.objects.create(
                 email=email,
@@ -142,7 +143,7 @@ class EmailCodeView(View):
             )
         send_verification_mail(email, code, 10, 'FRIENDEN 超级管理员登录', language='zh-CN', recipient_name='FRIENDEN 管理员')
         _audit(request, 'auth.code_sent', summary='平台管理员验证码已发送')
-        return dict(expires_in=600, masked_email=_mask_email(email), mfa_required=False)
+        return dict(expires_in=600, masked_email=_mask_email(email))
 
 
 def _mask_email(email):
@@ -155,29 +156,60 @@ class LoginView(View):
         data = _body(request)
         email = _require_email(_value(data, 'email'))
         now = timezone.now()
-        security = PlatformAdminSecurity.primary()
-        mfa_code = str(_value(data, 'mfa_code')).strip()
-        if security.mfa_enabled:
-            if not mfa_code:
-                raise PlatformAdminErrors.MFA_REQUIRED
-            if not security.verify_totp(security.totp_secret, mfa_code):
-                recovery_hash = security.hash_recovery_code(mfa_code)
-                if recovery_hash not in security.recovery_code_hashes:
-                    _audit(request, 'auth.login_failed', summary='MFA 验证失败')
-                    raise PlatformAdminErrors.MFA_INVALID
-                security.recovery_code_hashes = [item for item in security.recovery_code_hashes if item != recovery_hash]
-                security.save(update_fields=['recovery_code_hashes', 'updated_at'])
-        else:
-            code = PlatformAdminEmailCode.objects.filter(
-                email=email, code=str(_value(data, 'code')).strip(), consumed_at__isnull=True, expires_at__gt=now,
-            ).order_by('-id').first()
-            if code is None:
-                _audit(request, 'auth.login_failed', summary='验证码错误')
-                raise PlatformAdminErrors.CODE_INVALID
-            code.consumed_at = now
-            code.save(update_fields=['consumed_at'])
-        _audit(request, 'auth.login', summary='平台管理员登录')
-        return dict(**auth.get_platform_admin_token(email), mfa_enabled=security.mfa_enabled)
+        method = _value(data, 'method')
+        with transaction.atomic():
+            security = PlatformAdminSecurity.objects.select_for_update().get(pk=PlatformAdminSecurity.primary().pk)
+            if not security.login_window or now - security.login_window >= datetime.timedelta(minutes=5):
+                security.login_window, security.login_attempts = now, 0
+            if security.login_attempts >= 8:
+                return JsonResponse({'identifier': 'PLATFORM_ADMIN@RATE_LIMITED', 'message': '尝试次数较多，请稍后重试。'}, status=429)
+
+            valid = False
+            if method == 'password' and credentials.verify_password(security, _value(data, 'password')):
+                if security.mfa_enabled:
+                    return dict(mfa_required=True, challenge=credentials.issue_challenge(security))
+                valid = True
+            elif (method in ('totp', 'recovery') and security.mfa_enabled and credentials.has_password(security)
+                  and credentials.verify_challenge(security, _value(data, 'challenge'))):
+                valid = _consume_admin_factor(security, method, _value(data, 'code'))
+            elif method == 'enroll' and not credentials.has_password(security):
+                password, email_code = _value(data, 'password'), _value(data, 'email_code')
+                if credentials.valid_new_password(password) and isinstance(email_code, str) and len(email_code) == 6:
+                    code = PlatformAdminEmailCode.objects.select_for_update().filter(
+                        email=email, code=email_code, consumed_at__isnull=True, expires_at__gt=now,
+                    ).order_by('-id').first()
+                    valid = bool(code) and (not security.mfa_enabled or _consume_admin_factor(
+                        security, _value(data, 'factor_method'), _value(data, 'code'),
+                    ))
+                    if valid:
+                        code.consumed_at = now
+                        code.save(update_fields=['consumed_at'])
+                        credentials.set_password(security, password)
+            if not valid:
+                security.login_attempts += 1
+                security.save(update_fields=['login_window', 'login_attempts'])
+                _audit(request, 'auth.login_failed', summary='管理员认证失败')
+            else:
+                security.login_attempts = 0
+                security.login_challenge_hash = ''
+                security.save()
+                _audit(request, 'auth.login', summary='平台管理员登录')
+                return dict(**auth.get_platform_admin_token(email, security.auth_epoch), mfa_enabled=security.mfa_enabled)
+        raise PlatformAdminErrors.CODE_INVALID
+
+
+def _consume_admin_factor(security, method, code):
+    if method == 'totp':
+        counter = security.totp_counter(security.totp_secret, code, security.totp_last_counter)
+        if counter is not None:
+            security.totp_last_counter = counter
+            return True
+    if method == 'recovery' and isinstance(code, str) and len(code) <= 80:
+        hashed = security.hash_recovery_code(code)
+        if any(secrets.compare_digest(item, hashed) for item in security.recovery_code_hashes):
+            security.recovery_code_hashes = [item for item in security.recovery_code_hashes if item != hashed]
+            return True
+    return False
 
 
 class DashboardView(View):
@@ -642,17 +674,21 @@ class MfaVerifyView(View):
         secret = Config.get_value_by_key(CI.PLATFORM_ADMIN_MFA_PENDING_SECRET, default='')
         if not secret:
             raise PlatformAdminErrors.MFA_NOT_PENDING
-        if not PlatformAdminSecurity.verify_totp(secret, _value(_body(request), 'code')):
+        counter = PlatformAdminSecurity.totp_counter(secret, _value(_body(request), 'code'))
+        if counter is None:
             raise PlatformAdminErrors.MFA_INVALID
         recovery_codes = [secrets.token_hex(4).upper() for _ in range(8)]
         security = PlatformAdminSecurity.primary()
         security.totp_secret = secret
+        security.totp_last_counter = counter
+        security.login_challenge_hash = ''
+        security.auth_epoch += 1
         security.mfa_enabled = True
         security.recovery_code_hashes = [security.hash_recovery_code(item) for item in recovery_codes]
         security.save()
         Config.update_value(CI.PLATFORM_ADMIN_MFA_PENDING_SECRET, '')
         _audit(request, 'mfa.enabled', summary='启用 MFA')
-        return dict(recovery_codes=recovery_codes)
+        return dict(recovery_codes=recovery_codes, **auth.get_platform_admin_token(email=_admin_email(), auth_epoch=security.auth_epoch))
 
 
 class MfaDisableView(View):
@@ -662,11 +698,14 @@ class MfaDisableView(View):
         if not security.verify_totp(security.totp_secret, _value(_body(request), 'code')):
             raise PlatformAdminErrors.MFA_INVALID
         security.totp_secret = ''
+        security.totp_last_counter = -1
+        security.login_challenge_hash = ''
+        security.auth_epoch += 1
         security.mfa_enabled = False
         security.recovery_code_hashes = []
         security.save()
         _audit(request, 'mfa.disabled', summary='关闭 MFA')
-        return OK
+        return auth.get_platform_admin_token(email=_admin_email(), auth_epoch=security.auth_epoch)
 
 
 def _audit_payload(item):

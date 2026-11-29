@@ -134,6 +134,8 @@ class PlatformAdminEmailReviewTests(TestCase):
 
 
 class PlatformAdminSecurityTests(TestCase):
+    password = 'test-platform-password-2026'
+
     def setUp(self):
         Config.objects.update_or_create(key=CI.ADMIN_EMAIL, defaults={'value': 'admin@example.com'})
 
@@ -156,7 +158,7 @@ class PlatformAdminSecurityTests(TestCase):
         )
         request = RequestFactory().post(
             '/platform-admin/login',
-            data='{"email":"admin@example.com","code":"123456"}',
+            data=json.dumps({'email':'admin@example.com','method':'enroll','email_code':'123456','password':self.password}),
             content_type='application/json',
         )
         response = LoginView.as_view()(request)
@@ -215,12 +217,15 @@ class PlatformAdminSecurityTests(TestCase):
             self.assertFalse(result['oauth_developer_enabled'])
             self.assertFalse(result['qq_binding_granted'])
 
-    def test_mfa_enabled_skips_email_code_and_logs_in_with_totp(self):
+    def test_mfa_login_requires_password_and_consumes_challenge(self):
+        from django.contrib.auth.hashers import make_password
+
         secret = PlatformAdminSecurity.new_secret()
         security = PlatformAdminSecurity.primary()
         security.totp_secret = secret
         security.mfa_enabled = True
-        security.save(update_fields=['totp_secret', 'mfa_enabled', 'updated_at'])
+        security.password_hash = make_password(self.password)
+        security.save()
 
         email_request = RequestFactory().post(
             '/platform-admin/email-code',
@@ -228,7 +233,7 @@ class PlatformAdminSecurityTests(TestCase):
             content_type='application/json',
         )
         email_response = EmailCodeView.as_view()(email_request)
-        self.assertTrue(email_response['mfa_required'])
+        self.assertIn('masked_email', email_response)
         self.assertFalse(PlatformAdminEmailCode.objects.exists())
 
         at = timezone.now().replace(microsecond=0)
@@ -237,14 +242,16 @@ class PlatformAdminSecurityTests(TestCase):
         digest = hmac.new(b32decode(padded), (timestamp // 30).to_bytes(8, 'big'), hashlib.sha1).digest()
         index = digest[-1] & 0x0F
         mfa_code = f'{(int.from_bytes(digest[index:index + 4], "big") & 0x7FFFFFFF) % 1_000_000:06d}'
-        login_request = RequestFactory().post(
-            '/platform-admin/login',
-            data=json.dumps({'email': 'admin@example.com', 'mfa_code': mfa_code}),
-            content_type='application/json',
-        )
+        def login(**data):
+            return self.client.post('/platform-admin/login', {'email':'admin@example.com', **data}, content_type='application/json')
+
         with patch('PlatformAdmin.models.timezone.now', return_value=at):
-            response = LoginView.as_view()(login_request)
-        self.assertIn('auth', response)
+            self.assertNotEqual(login(method='totp', code=mfa_code).json()['identifier'], 'OK')
+            first = login(method='password', password=self.password).json()['body']
+            self.assertNotIn('auth', first)
+            second = {'method':'totp', 'code':mfa_code, 'challenge':first['challenge']}
+            self.assertIn('auth', login(**second).json()['body'])
+            self.assertNotEqual(login(**second).json()['identifier'], 'OK')
 
     def test_audit_serialization_ignores_anonymous_django_user(self):
         request = RequestFactory().get('/platform-admin/chats/1/messages')

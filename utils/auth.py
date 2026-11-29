@@ -129,6 +129,9 @@ def require_platform_admin(func):
         request = get_request(*args)
         token = _get_authorization_token(request)
         data = decrypt(token, expected_type='platform_admin_access')
+        from PlatformAdmin.models import PlatformAdminSecurity
+        if data.get('password_auth') != 1 or data.get('auth_epoch') != PlatformAdminSecurity.primary().auth_epoch:
+            raise AuthErrors.REVOKED
         request.platform_admin_email = data['email']
         return func(*args, **kwargs)
     return wrapper
@@ -164,9 +167,12 @@ def get_space_login_token(space):
     )
 
 
-def get_platform_admin_token(email):
+def get_platform_admin_token(email, auth_epoch=None):
+    if auth_epoch is None:
+        from PlatformAdmin.models import PlatformAdminSecurity
+        auth_epoch = PlatformAdminSecurity.primary().auth_epoch
     access_token, access_payload = _encode_token(
-        dict(email=email),
+        dict(email=email, password_auth=1, auth_epoch=auth_epoch),
         expire_second=PLATFORM_ADMIN_ACCESS_EXPIRE_SECONDS,
         token_type='platform_admin_access',
     )
