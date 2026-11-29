@@ -935,7 +935,7 @@ class User(models.Model):
             was_alive = locked.is_alive_at(now)
             User.objects.filter(id=self.id).update(last_heartbeat=now)
         self.last_heartbeat = now
-        if not was_alive:
+        if not was_alive and (locked.interface_preferences or {}).get('presence_mode') != 'invisible':
             from Chat.models import ChatUserPreference
             ChatUserPreference.emit_peer_online_events(self)
 
@@ -1320,6 +1320,8 @@ class User(models.Model):
         return self._permanent_vip_slot_cache
 
     def jsonl(self):
+        from User.presence import public_presence
+
         payload = self.dictify(
             'name',
             'signature',
@@ -1327,7 +1329,6 @@ class User(models.Model):
             'official',
             'operator',
             'verified',
-            'is_alive',
             'plaza_greeting',
             'growth_level',
             'is_permanent_vip',
@@ -1339,6 +1340,7 @@ class User(models.Model):
             'avatar_uri',
             'avatar_cache_key',
         )
+        payload.update(public_presence(self))
         from User.birthday import public_birthday_until
         payload['birthday_until'] = public_birthday_until(self)
         payload['growth_level_name'] = self._dictify_growth_level_name()
@@ -1349,7 +1351,9 @@ class User(models.Model):
         payload['permanent_vip_slot'] = self.permanent_vip_slot()
         return payload
 
-    def json_friend(self):
+    def json_friend(self, viewer=None):
+        from User.presence import friend_presence
+
         payload = self.dictify(
             'name',
             'signature',
@@ -1358,14 +1362,13 @@ class User(models.Model):
             'official',
             'operator',
             'verified',
-            'is_alive',
             'is_permanent_vip',
             'avatar_frame_style',
             'avatar_type',
             'avatar_uri',
             'avatar_cache_key',
-            'last_heartbeat',
         )
+        payload.update(friend_presence(self, viewer))
         from User.birthday import public_birthday_until
         payload['birthday_until'] = public_birthday_until(self)
         payload['growth_level'] = self.growth_level
@@ -1427,6 +1430,7 @@ class User(models.Model):
 
     def json_admin(self):
         data = self.jsonl()
+        data['is_alive'] = self.is_alive
         data['is_deleted'] = bool(self.is_deleted)
         data['has_removal_residue'] = self.has_removal_residue() if self.is_deleted else False
         data['chat_mute'] = self.chat_mute_payload()

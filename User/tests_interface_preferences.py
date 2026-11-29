@@ -1,5 +1,10 @@
-from django.test import TestCase
+from datetime import timedelta
+from unittest.mock import patch
 
+from django.test import TestCase
+from django.utils import timezone
+
+from Friendship.models import Friendship
 from Space.models import Space
 from User.models import User
 from utils.auth import get_login_token
@@ -68,3 +73,62 @@ class InterfacePreferencesTests(TestCase):
             with self.subTest(invalid=invalid):
                 self.assertEqual(self.save(invalid).status_code, 400)
         self.assertEqual(self.client.get(self.url, **self.headers).json()['body'], saved)
+
+    def test_last_seen_projection_is_viewer_aware_and_defaults_to_exact(self):
+        official = self.member.space.official_user
+        Friendship.create(self.member, self.other_member, bypass_capability=True).accept(self.other_member)
+        last_seen = timezone.now() - timedelta(hours=2)
+        User.objects.filter(pk=self.member.pk).update(last_heartbeat=last_seen)
+
+        def friend_payload(viewer):
+            rows = self.client.get('/friends/', **self.headers_for(viewer)).json()['body']
+            return next(row for row in rows if row['user_id'] == self.member.pk)
+
+        self.assertEqual(friend_payload(self.other_member)['last_heartbeat'], last_seen.timestamp())
+        self.assertEqual(self.save({'offline_display': 'approximate', 'offline_display_seen': True}).status_code, 200)
+        masked = friend_payload(self.other_member)
+        self.assertEqual(masked['last_active_bucket'], 'day')
+        self.assertEqual(masked['last_heartbeat'], 0)
+        self.assertEqual(friend_payload(official)['last_heartbeat'], last_seen.timestamp())
+
+        last_seen -= timedelta(days=1)
+        User.objects.filter(pk=self.member.pk).update(last_heartbeat=last_seen)
+        older = friend_payload(self.other_member)
+        self.assertNotIn('last_active_bucket', older)
+        self.assertEqual(older['last_heartbeat'], last_seen.timestamp())
+
+    @patch('Chat.models.ChatUserPreference.emit_peer_online_events')
+    def test_invisible_presence_freezes_when_heartbeat_continues(self, emit_online):
+        last_seen = timezone.now() - timedelta(hours=2)
+        User.objects.filter(pk=self.member.pk).update(last_heartbeat=last_seen)
+        saved = self.save({'presence_mode': 'invisible'}).json()['body']
+        self.assertEqual(saved['values'], {'presence_mode': 'invisible'})
+        self.member.refresh_from_db()
+        self.member.heartbeat()
+        self.assertTrue(self.member.is_alive)
+        self.assertFalse(self.member.jsonl()['is_alive'])
+        self.assertEqual(self.member.json_friend(self.other_member)['last_heartbeat'], last_seen.timestamp())
+        emit_online.assert_not_called()
+        self.save({'presence_mode': 'busy'})
+        self.member.refresh_from_db()
+        self.assertEqual(self.member.json_friend(self.other_member)['presence_status'], 'busy')
+
+    @patch('User.presence.current_calendar_busy_until')
+    @patch('User.interface_preferences.chronelle_bound', return_value=True)
+    def test_auto_presence_refreshes_and_shares_only_the_status(self, bound, calendar):
+        self.assertEqual(self.save({'presence_mode': 'auto'}).status_code, 200)
+        calendar.return_value = (timezone.now() + timedelta(minutes=2)).timestamp()
+        endpoint = '/users/me/presence/refresh'
+        for _ in range(2):
+            response = self.client.post(endpoint, HTTP_ORIGIN='https://frienden.jyonn.space', **self.headers)
+            self.assertEqual(response.json()['body'], {'presence_status': 'busy', 'is_alive': True})
+        calendar.assert_called_once()
+        self.member.refresh_from_db()
+        self.assertEqual(self.member.json_friend(self.other_member)['presence_status'], 'busy')
+        self.assertEqual(self.client.get(self.url, **self.headers).json()['body']['values'], {'presence_mode': 'auto'})
+        self.save({'presence_mode': 'online'})
+        self.member.refresh_from_db()
+        self.assertEqual(self.member.json_friend(self.other_member)['presence_status'], 'online')
+
+    def test_auto_presence_requires_chronelle_binding(self):
+        self.assertEqual(self.save({'presence_mode': 'auto'}).status_code, 409)

@@ -111,7 +111,7 @@ class SubmissionRecipientView(View):
         official = request.user.space.official_user
         if official and not official.is_deleted and official.id != request.user.id:
             recipients.append(dict(
-                user=official.json_friend(),
+                user=official.json_friend(request.user),
                 relationship=self._relationship(request.user, official),
                 role='official',
             ))
@@ -119,7 +119,7 @@ class SubmissionRecipientView(View):
             if item.user_id == request.user.id or item.user.is_deleted:
                 continue
             recipients.append(dict(
-                user=item.user.json_friend(),
+                user=item.user.json_friend(request.user),
                 relationship=self._relationship(request.user, item.user),
                 role='operator',
             ))

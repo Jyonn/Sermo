@@ -16,7 +16,7 @@ class FriendshipListView(View):
         rows = Friendship.friend_relations_of(request.user)
         result = []
         for friend, relation in rows:
-            payload = friend.json_friend()
+            payload = friend.json_friend(request.user)
             payload['responded_at'] = relation.responded_at.timestamp() if relation.responded_at else None
             result.append(payload)
         return result
@@ -79,7 +79,7 @@ class FriendshipExactSearchView(View):
                 FriendshipStatusChoice.PENDING: 'pending',
                 FriendshipStatusChoice.ACCEPTED: 'friend',
             }.get(relation.status, 'none')
-        return dict(user=target.json_friend(), relationship=relationship)
+        return dict(user=target.json_friend(request.user), relationship=relationship)
 
 
 class FriendshipOperatorView(View):
@@ -98,7 +98,7 @@ class FriendshipOperatorView(View):
     @auth.require_user
     def get(self, request: Request):
         return [
-            dict(user=item.user.json_friend(), relationship=self._relationship(request.user, item.user))
+            dict(user=item.user.json_friend(request.user), relationship=self._relationship(request.user, item.user))
             for item in SpaceOperator.objects.filter(space=request.user.space).select_related('user')
         ]
 

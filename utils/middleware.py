@@ -72,7 +72,8 @@ class APIPacker:
             response = self.pack(response, getattr(request, 'wechat_content_safety', None))
         private_paths = {
             '/users/me', '/users/me/chat-quick-actions', '/users/me/permissions-quotas',
-            '/users/me/interface-preferences',
+            '/users/me/interface-preferences', '/users/me/presence/refresh',
+            '/friends', '/friends/search', '/friends/operators', '/chats/submissions/recipients',
         }
         research_calendar = request.path.startswith('/research/') and (
             request.path.endswith('/calendar/') or '/chronelle/' in request.path

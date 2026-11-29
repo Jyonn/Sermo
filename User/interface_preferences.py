@@ -4,12 +4,16 @@ import re
 
 from django.db import transaction
 from django.http import JsonResponse
+from django.utils import timezone
 from django.views import View
 
 from User.models import User
+from User.presence import chronelle_bound
 from utils import auth
 
 CHOICES = {
+    'offline_display': ('exact', 'approximate'),
+    'presence_mode': ('online', 'invisible', 'busy', 'auto'),
     'appearance': ('system', 'light', 'dark'),
     'mobile_voice_input': ('hold', 'tap'),
     'square_entry': ('friends', 'explore'),
@@ -26,6 +30,8 @@ def valid_setting(key, value):
         return isinstance(value, str) and value in CHOICES[key]
     if key == 'christmas_background_override':
         return isinstance(value, bool)
+    if key == 'offline_display_seen':
+        return value is True
     if key == 'personal_theme':
         return (isinstance(value, dict) and set(value) == {'theme', 'period'}
                 and value['theme'] in THEMES and isinstance(value['period'], str)
@@ -38,7 +44,8 @@ def valid_setting(key, value):
 
 
 def snapshot(user):
-    preferences = dict(user.interface_preferences or {})
+    preferences = {key: value for key, value in (user.interface_preferences or {}).items()
+                   if not key.startswith('_')}
     revision = preferences.pop('revision', 0)
     return {'values': preferences, 'revision': revision}
 
@@ -63,6 +70,8 @@ class InterfacePreferencesView(View):
                 raise ValueError()
         except (TypeError, ValueError):
             return JsonResponse({'error': 'Invalid interface preferences'}, status=400)
+        if changes.get('presence_mode') == 'auto' and not chronelle_bound(request.user):
+            return JsonResponse({'error': 'Chronelle binding required'}, status=409)
 
         with transaction.atomic():
             user = User.objects.select_for_update().get(pk=request.user.pk)
@@ -73,6 +82,12 @@ class InterfacePreferencesView(View):
                     updated[key] = list(dict.fromkeys([*saved.get(key, []), *value]))[-MAX_SEEN:]
                 elif operation == 'patch' or key not in saved:
                     updated[key] = value
+            if updated.get('presence_mode', 'online') != saved.get('presence_mode', 'online'):
+                updated.pop('_presence_refresh_at', None)
+                updated.pop('_chronelle_busy_until', None)
+                updated.pop('_invisible_heartbeat', None)
+                if updated.get('presence_mode') == 'invisible':
+                    updated['_invisible_heartbeat'] = min(user.last_heartbeat, timezone.now()).timestamp()
             if updated != saved:
                 updated['revision'] = saved.get('revision', 0) + 1
                 user.interface_preferences = updated
