@@ -46,13 +46,21 @@ def invisible_quota(preferences, now):
     }
 
 
+def automatic_busy_until(preferences, now):
+    if preferences.get('presence_mode') == 'auto':
+        deadline = preferences.get('_chronelle_busy_until', 0)
+        if deadline > now.timestamp():
+            return deadline
+    return None
+
+
 def public_presence(user, now=None):
     now = now or timezone.now()
     preferences = user.interface_preferences or {}
     mode = effective_presence_mode(preferences, now)
     if mode == 'invisible' or not user.is_alive_at(now):
         status = 'offline'
-    elif mode == 'busy' or (mode == 'auto' and preferences.get('_chronelle_busy_until', 0) > now.timestamp()):
+    elif mode == 'busy' or automatic_busy_until(preferences, now) is not None:
         status = 'busy'
     else:
         status = 'online'
@@ -115,7 +123,12 @@ class PresenceRefreshView(View):
     def post(self, request):
         from User.chronelle_account import BindingFailure
         from User.chronelle_origins import authorization_site
+        from User.interface_preferences import snapshot
         from User.models import User
+
+        def response(user):
+            current_time = timezone.now()
+            return {**public_presence(user, current_time), 'preferences': snapshot(user, current_time)}
 
         now = timezone.now()
         stamp = now.timestamp()
@@ -123,7 +136,7 @@ class PresenceRefreshView(View):
             user = User.objects.select_for_update().get(pk=request.user.pk)
             preferences = dict(user.interface_preferences or {})
             if preferences.get('presence_mode') != 'auto' or stamp - preferences.get('_presence_refresh_at', 0) < 55:
-                return public_presence(user)
+                return response(user)
             preferences['_presence_refresh_at'] = stamp
             user.interface_preferences = preferences
             user.save(update_fields=['interface_preferences'])
@@ -131,7 +144,8 @@ class PresenceRefreshView(View):
             base, _ = authorization_site(request)
             busy_until = current_calendar_busy_until(user, base, now)
         except (BindingFailure, ValueError, TypeError, KeyError):
-            return public_presence(user)
+            user.refresh_from_db()
+            return response(user)
         with transaction.atomic():
             user = User.objects.select_for_update().get(pk=user.pk)
             preferences = dict(user.interface_preferences or {})
@@ -139,4 +153,4 @@ class PresenceRefreshView(View):
                 preferences['_chronelle_busy_until'] = busy_until
                 user.interface_preferences = preferences
                 user.save(update_fields=['interface_preferences'])
-        return public_presence(user)
+        return response(user)

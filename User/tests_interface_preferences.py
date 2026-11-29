@@ -127,11 +127,24 @@ class InterfacePreferencesTests(TestCase):
         endpoint = '/users/me/presence/refresh'
         for _ in range(2):
             response = self.client.post(endpoint, HTTP_ORIGIN='https://frienden.jyonn.space', **self.headers)
-            self.assertEqual(response.json()['body'], {'presence_status': 'busy', 'is_alive': True})
+            refreshed = response.json()['body']
+            self.assertEqual(refreshed['presence_status'], 'busy')
+            self.assertTrue(refreshed['is_alive'])
+            self.assertEqual(refreshed['preferences']['automatic_busy_until'], calendar.return_value)
         calendar.assert_called_once()
         self.member.refresh_from_db()
-        self.assertEqual(self.member.json_friend(self.other_member)['presence_status'], 'busy')
-        self.assertEqual(self.client.get(self.url, **self.headers).json()['body']['values'], {'presence_mode': 'auto'})
+        shared = self.member.json_friend(self.other_member)
+        self.assertEqual(shared['presence_status'], 'busy')
+        self.assertNotIn('automatic_busy_until', shared)
+        self.assertEqual(self.client.get(self.url, **self.headers).json()['body'], refreshed['preferences'])
+
+        calendar.return_value = timezone.now().timestamp()
+        with patch('django.utils.timezone.now', return_value=timezone.now() + timedelta(seconds=65)):
+            free = self.client.post(endpoint, HTTP_ORIGIN='https://frienden.jyonn.space', **self.headers).json()['body']
+            self.assertEqual(free['presence_status'], 'online')
+            self.assertIsNone(free['preferences']['automatic_busy_until'])
+            self.assertEqual(free['preferences']['values'], {'presence_mode': 'auto'})
+
         self.save({'presence_mode': 'online'})
         self.member.refresh_from_db()
         self.assertEqual(self.member.json_friend(self.other_member)['presence_status'], 'online')

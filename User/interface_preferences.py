@@ -8,7 +8,9 @@ from django.utils import timezone
 from django.views import View
 
 from User.models import User
-from User.presence import INVISIBLE_LIMIT, chronelle_bound, effective_presence_mode, invisible_quota, invisible_starts
+from User.presence import (
+    INVISIBLE_LIMIT, automatic_busy_until, chronelle_bound, effective_presence_mode, invisible_quota, invisible_starts,
+)
 from utils import auth
 
 CHOICES = {
@@ -50,7 +52,12 @@ def snapshot(user, now=None):
     revision = preferences.pop('revision', 0)
     if 'presence_mode' in saved:
         preferences['presence_mode'] = effective_presence_mode(saved, now)
-    return {'values': preferences, 'revision': revision, 'invisible': invisible_quota(saved, now)}
+    return {
+        'values': preferences,
+        'revision': revision,
+        'invisible': invisible_quota(saved, now),
+        'automatic_busy_until': automatic_busy_until(saved, now),
+    }
 
 
 class InterfacePreferencesView(View):
