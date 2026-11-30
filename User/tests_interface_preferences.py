@@ -73,6 +73,18 @@ class InterfacePreferencesTests(TestCase):
         self.member.refresh_from_db()
         self.assertEqual(self.member.chat_bubble_style, 'default')
 
+    def test_liquid_glass_material_is_an_independent_account_setting(self):
+        self.save({'personal_theme': {'theme': 'default', 'period': 'default'}})
+        response = self.save({'liquid_glass_material': 'paper'})
+        self.assertEqual(response.status_code, 200)
+        self.save({'personal_theme': {'theme': 'liquid-glass', 'period': 'default'}})
+        self.assertEqual(self.client.get(self.url, **self.headers_for(self.member)).json()['body']['values'], {
+            'personal_theme': {'theme': 'liquid-glass', 'period': 'default'},
+            'liquid_glass_material': 'paper',
+        })
+        self.assertEqual(self.client.get(self.url, **self.headers_for(self.other_member)).json()['body']['values'], {})
+        self.assertEqual(self.save({'liquid_glass_material': 'weave'}).json()['body']['values']['liquid_glass_material'], 'weave')
+
     def test_seen_themes_are_merged_and_bounded(self):
         self.save({'seen_theme_tokens': [f'christmas:{2000 + i}' for i in range(20)]})
         saved = self.save({'seen_theme_tokens': ['christmas:2019', 'birthday:123:2026']}).json()['body']['values']
@@ -84,6 +96,7 @@ class InterfacePreferencesTests(TestCase):
         saved = self.save({'appearance': 'dark'}).json()['body']
         for invalid in ({'appearance': False}, {'square_layout_user': 'unknown'}, {'square_entry': ''},
                         {'user_id': self.other_member.id}, {'christmas_background_override': 1},
+                        {'liquid_glass_material': 'glaze'}, {'liquid_glass_material': None},
                         {'personal_theme': {'theme': 'christmas-2026', 'period': 'default||bad'}},
                         {'seen_theme_tokens': ['bad token']}, {'seen_theme_tokens': ['default'] * 21}):
             with self.subTest(invalid=invalid):

@@ -17,6 +17,7 @@ CHOICES = {
     'offline_display': ('exact', 'approximate'),
     'presence_mode': ('online', 'invisible', 'busy', 'auto'),
     'appearance': ('system', 'light', 'dark'),
+    'liquid_glass_material': ('weave', 'paper'),
     'mobile_voice_input': ('hold', 'tap'),
     'square_entry': ('friends', 'explore'),
     'square_layout_mode': ('unified', 'per-channel'),
