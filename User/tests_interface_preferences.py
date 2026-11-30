@@ -83,7 +83,21 @@ class InterfacePreferencesTests(TestCase):
             'liquid_glass_material': 'paper',
         })
         self.assertEqual(self.client.get(self.url, **self.headers_for(self.other_member)).json()['body']['values'], {})
-        self.assertEqual(self.save({'liquid_glass_material': 'weave'}).json()['body']['values']['liquid_glass_material'], 'weave')
+        self.assertEqual(self.save({'liquid_glass_material': 'ink'}).json()['body']['values']['liquid_glass_material'], 'ink')
+
+    def test_retired_weave_preferences_switch_to_terrazzo(self):
+        self.member.interface_preferences = {'liquid_glass_material': 'weave', 'appearance': 'dark', 'revision': 3}
+        self.member.save(update_fields=['interface_preferences'])
+        saved = self.client.get(self.url, **self.headers).json()['body']
+        self.assertEqual(saved['values'], {'liquid_glass_material': 'terrazzo', 'appearance': 'dark'})
+        self.assertEqual(saved['revision'], 3)
+
+        patched = self.save({'appearance': 'light'}).json()['body']
+        self.assertEqual(patched['values'], {'liquid_glass_material': 'terrazzo', 'appearance': 'light'})
+        self.assertEqual(patched['revision'], 4)
+        self.member.refresh_from_db()
+        self.assertEqual(self.member.interface_preferences['liquid_glass_material'], 'terrazzo')
+        self.assertEqual(self.save({'liquid_glass_material': 'weave'}).json()['body'], patched)
 
     def test_seen_themes_are_merged_and_bounded(self):
         self.save({'seen_theme_tokens': [f'christmas:{2000 + i}' for i in range(20)]})

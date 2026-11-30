@@ -17,7 +17,7 @@ CHOICES = {
     'offline_display': ('exact', 'approximate'),
     'presence_mode': ('online', 'invisible', 'busy', 'auto'),
     'appearance': ('system', 'light', 'dark'),
-    'liquid_glass_material': ('weave', 'paper'),
+    'liquid_glass_material': ('terrazzo', 'paper', 'ink'),
     'mobile_voice_input': ('hold', 'tap'),
     'square_entry': ('friends', 'explore'),
     'square_layout_mode': ('unified', 'per-channel'),
@@ -26,6 +26,12 @@ CHOICES = {
 THEMES = ('default', 'christmas-2026', 'birthday-botanical', 'liquid-glass')
 TOKEN = re.compile(r'[A-Za-z0-9:_-]{1,120}')
 MAX_SEEN = 20
+
+
+def normalize_liquid_glass_material(values):
+    # Keep existing records and clients on the new default after retiring the weave.
+    if values.get('liquid_glass_material') == 'weave':
+        values['liquid_glass_material'] = 'terrazzo'
 
 
 def valid_setting(key, value):
@@ -50,6 +56,7 @@ def snapshot(user, now=None):
     now = now or timezone.now()
     saved = user.interface_preferences or {}
     preferences = {key: value for key, value in saved.items() if not key.startswith('_')}
+    normalize_liquid_glass_material(preferences)
     revision = preferences.pop('revision', 0)
     if 'presence_mode' in saved:
         preferences['presence_mode'] = effective_presence_mode(saved, now)
@@ -77,6 +84,7 @@ class InterfacePreferencesView(View):
             operation, changes = next(iter(payload.items()))
             if operation not in ('patch', 'migrate') or not isinstance(changes, dict) or not changes:
                 raise ValueError()
+            normalize_liquid_glass_material(changes)
             if not all(valid_setting(key, value) for key, value in changes.items()):
                 raise ValueError()
         except (TypeError, ValueError):
@@ -89,6 +97,7 @@ class InterfacePreferencesView(View):
             now = timezone.now()
             saved = user.interface_preferences or {}
             updated = dict(saved)
+            normalize_liquid_glass_material(updated)
             previous_mode = effective_presence_mode(saved, now)
             if saved.get('presence_mode') == 'invisible':
                 updated.setdefault('_invisible_starts', invisible_starts(saved))
