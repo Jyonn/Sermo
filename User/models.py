@@ -1622,6 +1622,7 @@ class UserFeatureDiscovery(models.Model):
         return [
             reward for unlock_level, rewards in LEVEL_REWARDS.items() for reward in rewards
             if (reward['category'] == 'frame' and reward['asset_key'] in SINGER_AVATAR_FRAMES and unlock_level <= level)
+            or (reward['id'] == 'bubble.liquid-glass' and unlock_level <= level)
             or (reward['category'] == 'profile' and reward['asset_key'] in MUSIC_PROFILE_UNLOCK_LEVELS
                 and (unlock_level <= level or reward['asset_key'] in owned_music_profiles))
         ]

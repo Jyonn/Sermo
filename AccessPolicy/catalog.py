@@ -122,10 +122,13 @@ for background in ACTIVITY_PERSONALIZATION.get('chat_background_theme', set()):
         'menu.personalization.background', 'celebration', asset_key=background,
     )
 
-for style in PERSONALIZATION_LEVELS['chat_bubble_style']:
+for style, level in PERSONALIZATION_LEVELS['chat_bubble_style'].items():
+    is_liquid_glass = style == 'liquid-glass'
     register(
-        f'menu.personalization.bubble.use.{style}', style, style,
+        f'menu.personalization.bubble.use.{style}',
+        '液态玻璃' if is_liquid_glass else style, 'Liquid Glass' if is_liquid_glass else style,
         'menu.personalization.bubble', 'chat_bubble', asset_key=style,
+        requirement={'field': 'growth_level', 'op': 'gte', 'value': level} if is_liquid_glass else None,
     )
 
 for style in ACTIVITY_PERSONALIZATION['chat_bubble_style']:

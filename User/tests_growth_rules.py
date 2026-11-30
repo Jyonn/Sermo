@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 from django.test import SimpleTestCase, TestCase
 
 from Space.models import Space
@@ -35,6 +37,7 @@ class GrowthRuleTests(SimpleTestCase):
         self.assertEqual(rewards['background.zen']['rarity'], 'rare')
         self.assertEqual(rewards['bubble.zen']['rarity'], 'common')
         self.assertEqual(rewards['bubble.mosaic']['rarity'], 'common')
+        self.assertEqual(rewards['bubble.liquid-glass']['rarity'], 'epic')
         self.assertEqual(rewards['bubble.newspaper']['rarity'], 'common')
         self.assertEqual(rewards['bubble.hero']['rarity'], 'uncommon')
         self.assertEqual(rewards['bubble.bauhaus']['rarity'], 'uncommon')
@@ -137,6 +140,22 @@ class GrowthReconciliationTests(TestCase):
     def setUp(self):
         space = Space.objects.create(name='Growth Space', slug='growth-space', email='admin@example.com')
         self.user = User.create(space=space, name='Member')
+
+    def test_liquid_glass_grants_once_to_existing_level_fourteen_members(self):
+        capability = 'menu.personalization.bubble.use.liquid-glass'
+        self.assertFalse(self.user.has_capability(capability, {'growth_level': 13, 'permanent_vip': True}))
+        self.assertTrue(self.user.has_capability(capability, {'growth_level': 14}))
+        self.user.growth_level = 14
+        self.user.save(update_fields=['growth_level'])
+        with (
+            patch.object(User, 'growth_level_cap', return_value=(18, '')),
+            patch.object(User, 'reconcile_growth', return_value=GROWTH_THRESHOLDS[13]),
+        ):
+            self.user.calculate_growth()
+            self.user.calculate_growth()
+            self.user.set_personalization(chat_bubble_style='liquid-glass', avatar_frame_style='none')
+        self.assertEqual(self.user.chat_bubble_style, 'liquid-glass')
+        self.assertEqual(UserResourceInventory.objects.filter(user=self.user, reward_id='bubble.liquid-glass').count(), 1)
 
     def test_reconciliation_removes_unknown_events_and_repairs_points(self):
         valid = GrowthEvent.objects.create(

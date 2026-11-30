@@ -22,7 +22,7 @@ CHOICES = {
     'square_layout_mode': ('unified', 'per-channel'),
     **{f'square_layout_{channel}': ('list', 'masonry') for channel in ('explore', 'friends', 'user')},
 }
-THEMES = ('default', 'christmas-2026', 'birthday-botanical')
+THEMES = ('default', 'christmas-2026', 'birthday-botanical', 'liquid-glass')
 TOKEN = re.compile(r'[A-Za-z0-9:_-]{1,120}')
 MAX_SEEN = 20
 

@@ -63,6 +63,16 @@ class InterfacePreferencesTests(TestCase):
         patched = self.save({'mobile_voice_input': 'tap'}).json()['body']
         self.assertEqual(patched['values'], {**saved['values'], 'mobile_voice_input': 'tap'})
 
+    def test_liquid_glass_theme_saves_independently_of_bubble_unlock(self):
+        theme = {'theme': 'liquid-glass', 'period': 'default'}
+        result = self.save({'personal_theme': theme, 'seen_theme_tokens': ['liquid-glass']})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(self.client.get(self.url, **self.headers).json()['body']['values'], {
+            'personal_theme': theme, 'seen_theme_tokens': ['liquid-glass'],
+        })
+        self.member.refresh_from_db()
+        self.assertEqual(self.member.chat_bubble_style, 'default')
+
     def test_seen_themes_are_merged_and_bounded(self):
         self.save({'seen_theme_tokens': [f'christmas:{2000 + i}' for i in range(20)]})
         saved = self.save({'seen_theme_tokens': ['christmas:2019', 'birthday:123:2026']}).json()['body']['values']

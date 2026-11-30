@@ -61,7 +61,7 @@ class SingerAvatarFrameTests(TestCase):
                     if item['capability_key'].startswith('appearance.')}
 
         unlocked = {'frame.joker-xue', 'frame.khalil-fong', 'profile.accusefive',
-                    'profile.landlords-cat', 'profile.she', 'profile.mayday'}
+                    'profile.landlords-cat', 'profile.she', 'profile.mayday', 'bubble.liquid-glass'}
         with patch.object(User, 'effective_growth_level', return_value=16):
             self.assertEqual(styles(headers), dict.fromkeys(unlocked, True))
             locked = self.client.post(url, {'reward_id': 'frame.gem'}, content_type='application/json', **headers)
