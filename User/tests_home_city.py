@@ -1,0 +1,78 @@
+from unittest.mock import Mock, patch
+
+from django.core.cache import cache
+from django.test import TestCase
+
+from Space.models import Space
+from User.models import User
+from utils.auth import get_login_token
+
+
+class HomeCityTests(TestCase):
+    def setUp(self):
+        space = Space.objects.create(name='City tests', slug='city-tests', email='city@example.com')
+        self.user = User.create(space=space, name='Member', language='zh-CN')
+        self.headers = {'HTTP_AUTHORIZATION': f"Bearer {get_login_token(self.user)['auth']}"}
+        self.route = '/users/me/home-city'
+        cache.delete('home-city-weather:v1:CN-CITY-3301')
+        cache.delete('home-city-weather:v1:CN-CITY-3301:request')
+
+    def post(self, route, body):
+        return self.client.post(route, body, content_type='application/json', **self.headers)
+
+    def test_manual_search_and_location_reduce_to_requested_precision(self):
+        domestic = self.client.get(self.route, {'q': '浙江杭州'}, **self.headers).json()['body'][0]
+        self.assertEqual(domestic['region'], '浙江省')
+        self.assertTrue(domestic['city'].startswith('杭州'))
+        self.assertNotIn('latitude', domestic)
+        overseas = self.post(self.route + '/location', {'latitude': 37.775, 'longitude': -122.419}).json()['body']
+        self.assertEqual(overseas['region'], '加利福尼亚州')
+        self.assertNotIn('city', overseas)
+        self.assertEqual(overseas['id'], 'US-CA')
+        located = self.post(self.route + '/location', {'latitude': 30.274, 'longitude': 120.155}).json()['body']
+        self.assertEqual(located, domestic)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.home_city_id, '')
+
+    def test_invalid_coordinates_and_untrusted_city_ids_are_rejected(self):
+        for coordinates in ({'latitude': 91, 'longitude': 121}, {'latitude': True, 'longitude': 50}):
+            self.assertEqual(self.post(self.route + '/location', coordinates).status_code, 400)
+        for invalid in ('somewhere', {'latitude': 31, 'longitude': 121}):
+            self.assertEqual(self.post(self.route, {'id': invalid}).status_code, 400)
+
+    def test_city_is_required_on_both_save_routes_and_removal_resets_both(self):
+        frame = {'chat_bubble_style': 'default', 'avatar_frame_style': 'weather-ink'}
+        wallpaper = {'theme': 'weather-paper'}
+        frame_route = '/users/me/personalization'
+        wallpaper_route = '/users/me/chat-background'
+        self.assertEqual(self.post(frame_route, frame).status_code, 400)
+        self.assertEqual(self.post(wallpaper_route, wallpaper).status_code, 400)
+        me = self.post(self.route, {'id': 'CN-CITY-3301', 'latitude': 123}).json()['body']
+        self.assertEqual(me['home_city']['id'], 'CN-CITY-3301')
+        self.assertEqual(self.post(frame_route, frame).status_code, 200)
+        self.assertEqual(self.post(wallpaper_route, wallpaper).status_code, 200)
+        self.user.refresh_from_db()
+        self.assertNotIn('home_city', self.user.tiny_json())
+        cleared = self.client.delete(self.route, **self.headers).json()['body']
+        self.assertIsNone(cleared['home_city'])
+        self.assertEqual(cleared['avatar_frame_style'], 'none')
+        self.assertEqual(cleared['chat_background_theme'], 'default')
+
+    @patch('User.home_city.requests.get')
+    def test_forecast_uses_approximate_center_and_is_cached(self, get):
+        self.post(self.route, {'id': 'CN-CITY-3301'})
+        get.return_value = Mock()
+        get.return_value.json.return_value = {'current': {'weather_code': 85, 'is_day': 0}}
+        weather = self.client.get(self.route + '/weather', **self.headers).json()['body']
+        self.assertEqual(weather['kind'], 'snow')
+        self.assertFalse(weather['daylight'])
+        self.assertEqual(self.client.get(self.route + '/weather', **self.headers).json()['body'], weather)
+        get.assert_called_once()
+        params = get.call_args.kwargs['params']
+        self.assertEqual(params['latitude'], round(params['latitude'], 2))
+        self.assertEqual(params['longitude'], round(params['longitude'], 2))
+        self.post('/users/me/personalization', {'chat_bubble_style': 'default', 'avatar_frame_style': 'weather-ink'})
+        self.user.refresh_from_db()
+        public = self.user.tiny_json()
+        self.assertEqual(public['avatar_weather'], weather)
+        self.assertNotIn('home_city', public)

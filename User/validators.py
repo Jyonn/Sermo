@@ -4,6 +4,7 @@ from django.utils.translation import gettext_lazy as _
 
 from smartdjango import Error, Code
 from User.growth import MUSIC_PROFILE_UNLOCK_LEVELS, RETIRED_AVATAR_FRAMES, RETIRED_PROFILE_CARDS
+from User.home_city import WEATHER_STYLES
 from utils.space_slug import is_reserved_space_slug
 
 
@@ -89,6 +90,7 @@ class UserErrors:
     CHAT_BACKGROUND_FILE_TYPE_INVALID = Error(message=_('Invalid chat background image type'), code=Code.BadRequest)
     CHAT_BACKGROUND_KEY_INVALID = Error(message=_('Invalid chat background key'), code=Code.BadRequest)
     CHAT_BACKGROUND_THEME_INVALID = Error(message=_('Invalid chat background theme'), code=Code.BadRequest)
+    HOME_CITY_REQUIRED = Error(message=_('Set your city before saving weather appearances'), code=Code.BadRequest)
     PERSONALIZATION_INVALID = Error(message=_('Invalid personalization option'), code=Code.BadRequest)
     PERSONALIZATION_UNAVAILABLE = Error(message=_('This personalization option is no longer available'), code=Code.Forbidden)
     PERSONALIZATION_NOT_OWNED = Error(message=_('This personalization item has not been unlocked'), code=Code.Forbidden)
@@ -159,7 +161,7 @@ class UserValidator:
     CHAT_BACKGROUND_THEMES = {
         'default', 'paper', 'mint', 'comic', 'bauhaus', 'dragon', 'zen', 'mosaic', 'newsprint',
         'aurora-sky', 'hologram', 'frienden-night', 'frienden-garden', 'starry-night', 'noir-film', 'custom', 'explorer-duality',
-    }
+    } | WEATHER_STYLES
     PERSONALIZATION_OPTIONS = {
         'chat_bubble_style': {
             'default', 'comic', 'vip', 'zen', 'hero', 'dragon', 'bauhaus', 'mosaic',
@@ -170,7 +172,7 @@ class UserValidator:
         'avatar_frame_style': {
             'none', 'orbit', 'aurora', 'polaroid', 'papercut', 'mechanical',
             'niko-run', 'fufu-wave', 'xiaobai-run', 'vip', 'spider-web', 'explorer-conan',
-        },
+        } | WEATHER_STYLES,
         'statement_card_style': {
             'default', 'editorial', 'mosaic', 'hero', 'comic', 'receipt', 'vip', 'niko', 'fufu',
         },

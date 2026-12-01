@@ -1,6 +1,7 @@
 from django.urls import path
 from User.quick_actions import ChatQuickActionsView
 from User.interface_preferences import InterfacePreferencesView
+from User.home_city_views import HomeCityLocationView, HomeCityView, HomeCityWeatherView
 from User.presence import PresenceRefreshView
 from User.anonymous_persona_views import AnonymousPersonaView
 from User.permission_quotas import PersonalPermissionQuotaView
@@ -82,6 +83,9 @@ from User.views import (
 )
 
 urlpatterns = [
+    path('me/home-city', HomeCityView.as_view()),
+    path('me/home-city/location', HomeCityLocationView.as_view()),
+    path('me/home-city/weather', HomeCityWeatherView.as_view()),
     path('pocklo/callback', PockloCallbackView.as_view()),
     path('me/pocklo', PockloConnectionView.as_view()),
     path('me/pocklo/files', PockloFilesView.as_view()),
