@@ -3,7 +3,7 @@ from smartdjango import OK, Validator, analyse
 
 from Chat.models import Chat, ChatPurposeChoice
 from Message.validators import MessageErrors
-from Square.models import SquareMute, StatementComment
+from Square.validators import SquareErrors
 from User.anonymous_persona import discard_persona, issue_persona, persona_token
 from User.validators import UserErrors
 from utils import auth
@@ -32,11 +32,7 @@ class AnonymousPersonaView(View):
             chat.require_user_message_allowed(user)
             user.require_capability('chat.message.send.text')
             return issue_persona(user, 'chat', chat.id, rotate=bool(request.json.rotate))
-        user.space.require_square_enabled()
-        StatementComment.statement_for_user(user, statement_id)
-        SquareMute.require_can_participate(user)
-        # Commenting and replying have independent permissions and are checked again at send time.
-        return issue_persona(user, 'square', statement_id)
+        raise SquareErrors.ANONYMOUS_COMMENT_DISABLED
 
     @auth.require_user
     @analyse.json(persona_token)

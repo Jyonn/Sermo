@@ -797,63 +797,61 @@ class StatementApiTests(TestCase):
         self.assertEqual(quota['statements']['anonymous_weekly_limit'], 2)
         self.assertEqual(quota['statements']['anonymous_weekly_used'], 2)
 
-    def test_anonymous_author_and_other_commenters_can_reply_anonymously(self):
+    def test_anonymous_comments_and_personas_are_disabled(self):
         statement = Statement.create_statement(self.author, '匿名主题', 'public', [], is_anonymous=True)
-        author_comment = self.client.post(
-            f'/square/statements/{statement.id}/comments',
-            data=json.dumps({'text': '作者匿名回复', 'anonymous': 1}),
+        root = StatementComment.create_comment(self.friend, statement.id, '访客评论')
+        for user, payload in (
+            (self.author, {'anonymous': 1}),
+            (self.friend, {'anonymous': 1, 'parent_id': root.id}),
+            (self.author, {'anonymous_token': 'legacy-persona'}),
+        ):
+            with self.subTest(payload=payload):
+                response = self.client.post(
+                    f'/square/statements/{statement.id}/comments',
+                    data=json.dumps({'text': '匿名回复', **payload}),
+                    content_type='application/json',
+                    **self.authorization(user),
+                )
+                self.assertEqual(response.status_code, 403, response.content)
+                self.assertEqual(response.json()['identifier'], 'SQUARE@ANONYMOUS_COMMENT_DISABLED')
+
+        persona = self.client.post(
+            '/users/me/anonymous-identity',
+            data=json.dumps({'statement_id': statement.id}),
             content_type='application/json',
             **self.authorization(self.author),
         )
-        self.assertEqual(author_comment.status_code, 200, author_comment.content)
-        comment = author_comment.json()['body']
-        self.assertTrue(comment['is_anonymous'])
-        self.assertTrue(comment['is_author'])
-        self.assertEqual(comment['user']['user_id'], 0)
+        self.assertEqual(persona.status_code, 403, persona.content)
+        self.assertEqual(StatementComment.objects.filter(statement=statement).count(), 1)
 
-        public_author_comment = StatementComment.create_comment(self.author, statement.id, '作者公开回复')
-        self.assertFalse(public_author_comment.jsonl(viewer=self.author)['is_author'])
-
-        visitor_comment = StatementComment.create_comment(self.friend, statement.id, '访客评论')
-        anonymous_reply = self.client.post(
+        public_reply = self.client.post(
             f'/square/statements/{statement.id}/comments',
-            data=json.dumps({'text': '匿名回复访客', 'parent_id': visitor_comment.id, 'anonymous': 1}),
+            data=json.dumps({'text': '署名回复', 'parent_id': root.id}),
             content_type='application/json',
             **self.authorization(self.author),
         )
-        self.assertEqual(anonymous_reply.status_code, 200, anonymous_reply.content)
-        event = NotificationEvent.objects.get(
-            user=self.friend,
-            event_type=NotificationEventTypeChoice.SQUARE_COMMENT_REPLY,
-        )
-        self.assertTrue(event.payload['anonymous_actor'])
-        self.assertIsNone(event.actor_id)
-        self.assertEqual(event.json()['actor'], {'user_id': 0, 'name': '', 'anonymous': True})
-        title, body = event.render_delivery_message()
-        self.assertNotIn(self.author.name, title)
-        self.assertNotIn(self.author.name, body)
+        self.assertEqual(public_reply.status_code, 200, public_reply.content)
+        body = public_reply.json()['body']
+        self.assertEqual(body['user']['user_id'], self.author.id)
+        self.assertFalse(body['is_author'])
 
-        visitor_reply = self.client.post(
-            f'/square/statements/{statement.id}/comments',
-            data=json.dumps({'text': '访客匿名回复', 'anonymous': 1}),
-            content_type='application/json',
-            **self.authorization(self.friend),
-        )
-        self.assertEqual(visitor_reply.status_code, 200, visitor_reply.content)
-        comment = visitor_reply.json()['body']
-        self.assertTrue(comment['is_anonymous'])
-        self.assertFalse(comment['is_author'])
-        self.assertEqual(comment['user']['user_id'], 0)
+    def test_historical_anonymous_comments_keep_their_personas(self):
+        from User.anonymous_persona import public_persona
 
-    def test_named_statement_author_can_comment_anonymously_without_author_badge(self):
         statement = Statement.create_statement(self.author, '公开主题', 'public', [])
-        root = StatementComment.create_comment(self.friend, statement.id, '匿名评论', is_anonymous=True)
-        reply = StatementComment.create_comment(self.author, statement.id, '匿名回复', parent_id=root.id, is_anonymous=True)
+        root = StatementComment.objects.create(
+            statement=statement, user=self.friend, text='历史匿名评论',
+            is_anonymous=True, anonymous_persona=public_persona(0),
+        )
+        reply = StatementComment.objects.create(
+            statement=statement, user=self.author, parent=root, reply_to_user=self.friend,
+            text='历史匿名回复', is_anonymous=True, anonymous_persona=public_persona(1),
+        )
         payload = reply.jsonl(viewer=self.friend)
         self.assertTrue(payload['is_anonymous'])
         self.assertFalse(payload['is_author'])
         self.assertEqual(payload['user']['user_id'], 0)
-        self.assertNotEqual(payload['user']['anonymous_persona']['id'], payload['reply_to_user']['anonymous_persona']['id'])
+        self.assertEqual(payload['user']['anonymous_persona'], reply.anonymous_persona)
         self.assertEqual(payload['reply_to_user']['anonymous_persona'], root.anonymous_persona)
 
     def test_comment_mentions_only_record_friends_and_notify_them(self):

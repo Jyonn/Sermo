@@ -686,16 +686,16 @@ class StatementCommentView(View):
     )
     def post(self, request: Request, statement_id: int):
         request.user.space.require_square_enabled()
+        if request.json.anonymous or request.json.anonymous_token:
+            raise SquareErrors.ANONYMOUS_COMMENT_DISABLED
         check_user_text(request, request.json.text, ContentSafetyScene.COMMENT)
         comment = StatementComment.create_comment(
             request.user,
             statement_id,
             request.json.text,
             parent_id=request.json.parent_id,
-            is_anonymous=request.json.anonymous,
             sticker_asset_id=request.json.sticker_asset_id,
             mention_user_ids=request.json.mention_user_ids,
-            anonymous_token=request.json.anonymous_token,
         )
         if comment.parent_id:
             NotificationEvent.emit_square_event(

@@ -771,8 +771,9 @@ class StatementComment(models.Model):
         is_anonymous=False,
         sticker_asset_id=None,
         mention_user_ids=None,
-        anonymous_token='',
     ):
+        if is_anonymous:
+            raise SquareErrors.ANONYMOUS_COMMENT_DISABLED
         user.require_capability('square.interaction.reply' if parent_id is not None else 'square.interaction.comment')
         SquareMute.require_can_participate(user)
         _enforce_frequency(
@@ -784,7 +785,6 @@ class StatementComment(models.Model):
         statement = Statement.objects.select_for_update().filter(id=statement_id, is_deleted=False).first()
         if statement is None:
             raise SquareErrors.NOT_EXISTS
-        is_anonymous = bool(is_anonymous)
         parent = None
         if parent_id is not None:
             try:
@@ -800,8 +800,6 @@ class StatementComment(models.Model):
             text=normalized_text,
             parent=parent,
             reply_to_user=parent.user if parent is not None else None,
-            is_anonymous=is_anonymous,
-            anonymous_persona=cls._resolve_persona(user, statement_id, anonymous_token) if is_anonymous else None,
             sticker_asset=sticker_asset,
         )
         comment.record_mentions(user, normalized_text, mention_user_ids)
@@ -813,11 +811,6 @@ class StatementComment(models.Model):
         from Activity.bgm import BgmService
         BgmService.record(user, 'comment', comment)
         return comment
-
-    @staticmethod
-    def _resolve_persona(user, statement_id, token):
-        from User.anonymous_persona import resolve_persona
-        return resolve_persona(user, 'square', statement_id, token)
 
     def public_author(self):
         if not self.is_anonymous:
