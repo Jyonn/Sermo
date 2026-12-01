@@ -7,6 +7,7 @@ from django.utils.translation import gettext_lazy as _
 from django.views import View
 from smartdjango import Code, Error
 
+from Chat.models import Chat, ChatPurposeChoice, ChatTypeChoice
 from User.home_city import WEATHER_BACKGROUND_STYLES, WEATHER_FRAME_STYLES, city_weather, locate_place, place_payload, search_places
 from User.models import User
 from utils import auth
@@ -76,3 +77,24 @@ class HomeCityWeatherView(View):
     @auth.require_user
     def get(self, request):
         return _private_result(city_weather(request.user.home_city_id))
+
+
+class ChatPeerWeatherView(View):
+    @auth.require_user
+    def get(self, request, chat_id):
+        chat = Chat.objects.filter(
+            pk=chat_id, space_id=request.user.space_id, chat_type=ChatTypeChoice.DIRECT,
+            purpose=ChatPurposeChoice.NORMAL, is_deleted=False,
+        ).first()
+        if chat is None or not chat.has_active_member(request.user):
+            return _private_result(None)
+
+        peer = chat.active_members().exclude(user_id=request.user.pk).first()
+        if peer is None or (peer.user.interface_preferences or {}).get('share_home_weather') is not True:
+            return _private_result(None)
+        place_id = peer.user.home_city_id
+        city = place_payload(place_id, request.user.language)
+        if not city:
+            return _private_result(None)
+        weather = city_weather(place_id)
+        return _private_result({'city': city, 'weather': weather} if weather else None)

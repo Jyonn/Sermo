@@ -3,6 +3,8 @@ from unittest.mock import Mock, patch
 from django.core.cache import cache
 from django.test import TestCase
 
+from Chat.models import Chat, ChatTypeChoice
+from Friendship.models import Friendship
 from Space.models import Space
 from User.models import User
 from utils.auth import get_login_token
@@ -102,3 +104,50 @@ class HomeCityTests(TestCase):
         self.assertEqual(weather['code'], 97)
         self.assertTrue(weather['daylight'])
         self.assertAlmostEqual(get.call_args.kwargs['params']['latitude'], 30.27, places=1)
+
+    @patch('User.home_city_views.city_weather', return_value={'code': 85, 'daylight': False, 'expires_at': 2000000000})
+    def test_peer_weather_requires_current_friendship_and_explicit_sharing(self, forecast):
+        peer = User.create(space=self.user.space, name='Peer')
+        peer.home_city_id = 'US-CA'
+        peer.save(update_fields=['home_city_id'])
+        stranger = User.create(space=self.user.space, name='Stranger')
+        friendship = Chat.ensure_direct_friendship(self.user, peer)
+        chat = Chat.get_or_create_direct(self.user, peer)
+        route = f'/chats/{chat.pk}/peer-weather'
+        peer_headers = {'HTTP_AUTHORIZATION': f"Bearer {get_login_token(peer)['auth']}"}
+        stranger_headers = {'HTTP_AUTHORIZATION': f"Bearer {get_login_token(stranger)['auth']}"}
+
+        def patch_preferences(headers, **settings):
+            return self.client.post('/users/me/interface-preferences', {'patch': settings},
+                                    content_type='application/json', **headers)
+
+        self.assertIsNone(self.client.get(route, **self.headers).json()['body'])
+        forecast.assert_not_called()
+        self.assertEqual(patch_preferences(peer_headers, share_home_weather='true').status_code, 400)
+        self.assertEqual(patch_preferences(self.headers, weather_background_source='peer').json()['body']['values'],
+                         {'weather_background_source': 'peer'})
+        self.assertEqual(patch_preferences(peer_headers, share_home_weather=True).status_code, 200)
+        self.assertIsNone(self.client.get(route, **stranger_headers).json()['body'])
+        self.assertIsNone(self.client.get(route, **peer_headers).json()['body'])
+        self.assertNotEqual(self.client.get(route).status_code, 200)
+        forecast.assert_not_called()
+
+        response = self.client.get(route, {'id': 'CN-CITY-3301'}, **self.headers)
+        self.assertEqual(response['Cache-Control'], 'private, no-store')
+        report = response.json()['body']
+        self.assertEqual(report['weather']['code'], 85)
+        self.assertEqual(report['city']['id'], 'US-CA')
+        self.assertNotIn('latitude', report['city'])
+        forecast.assert_called_once_with('US-CA')
+
+        self.assertEqual(patch_preferences(peer_headers, share_home_weather=False).status_code, 200)
+        self.assertIsNone(self.client.get(route, **self.headers).json()['body'])
+        self.assertEqual(patch_preferences(peer_headers, share_home_weather=True).status_code, 200)
+        chat.chat_type = ChatTypeChoice.GROUP
+        chat.save(update_fields=['chat_type'])
+        self.assertIsNone(self.client.get(route, **self.headers).json()['body'])
+        chat.chat_type = ChatTypeChoice.DIRECT
+        chat.save(update_fields=['chat_type'])
+        Friendship.objects.filter(pk=friendship.pk).delete()
+        self.assertIsNone(self.client.get(route, **self.headers).json()['body'])
+        forecast.assert_called_once()

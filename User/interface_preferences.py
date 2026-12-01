@@ -19,6 +19,7 @@ CHOICES = {
     'appearance': ('system', 'light', 'dark'),
     'liquid_glass_material': ('terrazzo', 'paper', 'ink'),
     'mobile_voice_input': ('hold', 'tap'),
+    'weather_background_source': ('self', 'peer'),
     'square_entry': ('friends', 'explore'),
     'square_layout_mode': ('unified', 'per-channel'),
     **{f'square_layout_{channel}': ('list', 'masonry') for channel in ('explore', 'friends', 'user')},
@@ -37,7 +38,7 @@ def normalize_liquid_glass_material(values):
 def valid_setting(key, value):
     if key in CHOICES:
         return isinstance(value, str) and value in CHOICES[key]
-    if key == 'christmas_background_override':
+    if key in ('christmas_background_override', 'share_home_weather'):
         return isinstance(value, bool)
     if key == 'offline_display_seen':
         return value is True
