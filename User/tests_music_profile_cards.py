@@ -35,11 +35,12 @@ class MusicProfileCardTests(TestCase):
         ):
             first = self.user.json_me()
             second = self.user.json_me()
-        expected = {'accusefive', 'landlords-cat', 'she'}
+        expected = {'accusefive', 'landlords-cat'}
         for payload in (first, second):
             self.assertEqual(payload['profile_card_theme'], 'default')
             self.assertEqual({item['resource_key'] for item in payload['resource_inventory'] if item['resource_type'] == 'profile'}, expected)
-        self.assertEqual(UserResourceInventory.objects.filter(user=self.user, resource_type='profile').count(), 3)
-        self.equip('she')
+        self.assertEqual(UserResourceInventory.objects.filter(user=self.user, resource_type='profile').count(), 2)
+        with patch.object(User, 'effective_growth_level', return_value=14):
+            self.equip('landlords-cat')
         self.user.refresh_from_db()
-        self.assertEqual(self.user.profile_card_theme, 'she')
+        self.assertEqual(self.user.profile_card_theme, 'landlords-cat')

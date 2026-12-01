@@ -3,7 +3,7 @@ import string
 from django.utils.translation import gettext_lazy as _
 
 from smartdjango import Error, Code
-from User.growth import MUSIC_PROFILE_UNLOCK_LEVELS, SINGER_AVATAR_FRAMES
+from User.growth import MUSIC_PROFILE_UNLOCK_LEVELS, RETIRED_AVATAR_FRAMES, RETIRED_PROFILE_CARDS
 from utils.space_slug import is_reserved_space_slug
 
 
@@ -170,7 +170,7 @@ class UserValidator:
         'avatar_frame_style': {
             'none', 'orbit', 'aurora', 'polaroid', 'papercut', 'mechanical',
             'niko-run', 'fufu-wave', 'xiaobai-run', 'vip', 'spider-web', 'explorer-conan',
-        } | SINGER_AVATAR_FRAMES.keys(),
+        },
         'statement_card_style': {
             'default', 'editorial', 'mosaic', 'hero', 'comic', 'receipt', 'vip', 'niko', 'fufu',
         },
@@ -272,6 +272,10 @@ class UserValidator:
     @classmethod
     def personalization(cls, field, value):
         normalized = (value or '').strip().lower()
+        if field == 'avatar_frame_style' and normalized in RETIRED_AVATAR_FRAMES:
+            return 'none'
+        if field == 'profile_card_theme' and normalized in RETIRED_PROFILE_CARDS:
+            return 'default'
         if normalized not in cls.PERSONALIZATION_OPTIONS[field]:
             raise UserErrors.PERSONALIZATION_INVALID
         return normalized

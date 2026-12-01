@@ -128,20 +128,8 @@ CHAT_BACKGROUND_LEVELS = {
     'custom': 8,
 }
 
-@dataclass(frozen=True)
-class SingerAvatarFrame:
-    level: int
-    title: str
-    title_en: str
-    rarity: str
-
-
-SINGER_AVATAR_FRAMES = {
-    'joker-xue': SingerAvatarFrame(14, '薛之谦 · 星舱来信', 'Joker Xue · Signal from Orbit', 'epic'),
-    'khalil-fong': SingerAvatarFrame(15, '方大同 · 木弦留声', 'Khalil Fong · Acoustic Soul', 'epic'),
-    'gem': SingerAvatarFrame(17, '邓紫棋 · 赤金耀光', 'G.E.M. · Golden Radiance', 'legendary'),
-    'eason-chan': SingerAvatarFrame(18, '陈奕迅 · 梦幕回响', 'Eason Chan · Encore in the Dark', 'legendary'),
-}
+RETIRED_AVATAR_FRAMES = frozenset({'joker-xue', 'khalil-fong', 'gem', 'eason-chan'})
+RETIRED_PROFILE_CARDS = frozenset({'she'})
 
 
 PERSONALIZATION_LEVELS = {
@@ -154,7 +142,6 @@ PERSONALIZATION_LEVELS = {
     'avatar_frame_style': {
         'none': 1, 'orbit': 2, 'polaroid': 3, 'aurora': 7,
         'papercut': 9, 'mechanical': 13, 'niko-run': 16, 'fufu-wave': 17,
-        **{style: frame.level for style, frame in SINGER_AVATAR_FRAMES.items()},
     },
 }
 
@@ -219,7 +206,6 @@ def _reward(reward_id, level, category, title, rarity, asset_key=None, capabilit
 MUSIC_PROFILE_REWARDS = {
     13: _reward('profile.accusefive', 13, 'profile', '告五人 · 月台夜歌', 'rare', 'accusefive'),
     14: _reward('profile.landlords-cat', 14, 'profile', '房东的猫 · 窗边小调', 'rare', 'landlords-cat'),
-    15: _reward('profile.she', 15, 'profile', 'S.H.E · 三色和声', 'epic', 'she'),
     16: _reward('profile.mayday', 16, 'profile', '五月天 · 蓝色主场', 'legendary', 'mayday'),
 }
 MUSIC_PROFILE_UNLOCK_LEVELS = {reward['asset_key']: level for level, reward in MUSIC_PROFILE_REWARDS.items()}
@@ -253,10 +239,6 @@ LEVEL_REWARDS = {
 }
 for level, reward in MUSIC_PROFILE_REWARDS.items():
     LEVEL_REWARDS[level].append(reward)
-for style, frame in SINGER_AVATAR_FRAMES.items():
-    LEVEL_REWARDS[frame.level].append(
-        _reward(f'frame.{style}', frame.level, 'frame', frame.title, frame.rarity, style)
-    )
 
 
 def level_unlock_titles(level):

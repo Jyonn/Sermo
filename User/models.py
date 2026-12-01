@@ -42,7 +42,8 @@ from User.growth import (
     MUSIC_PROFILE_UNLOCK_LEVELS,
     PERMANENT_VIP_RESOURCES,
     RESOURCE_REWARD_CATEGORIES,
-    SINGER_AVATAR_FRAMES,
+    RETIRED_AVATAR_FRAMES,
+    RETIRED_PROFILE_CARDS,
     WEEKLY_GROWTH_LIMIT,
     level_unlock_titles,
     resolve_event_rule,
@@ -1621,8 +1622,7 @@ class UserFeatureDiscovery(models.Model):
         ).values_list('resource_key', flat=True))
         return [
             reward for unlock_level, rewards in LEVEL_REWARDS.items() for reward in rewards
-            if (reward['category'] == 'frame' and reward['asset_key'] in SINGER_AVATAR_FRAMES and unlock_level <= level)
-            or (reward['id'] == 'bubble.liquid-glass' and unlock_level <= level)
+            if (reward['id'] == 'bubble.liquid-glass' and unlock_level <= level)
             or (reward['category'] == 'profile' and reward['asset_key'] in MUSIC_PROFILE_UNLOCK_LEVELS
                 and (unlock_level <= level or reward['asset_key'] in owned_music_profiles))
         ]
@@ -1744,9 +1744,12 @@ class UserResourceInventory(models.Model):
 
     @classmethod
     def payload_for(cls, user):
+        active = cls.objects.filter(user=user).exclude(
+            resource_type='frame', resource_key__in=RETIRED_AVATAR_FRAMES,
+        ).exclude(resource_type='profile', resource_key__in=RETIRED_PROFILE_CARDS)
         return [item.dictify(
             'resource_type', 'reward_id', 'resource_key', 'source', 'source_reference', 'metadata', 'acquired_at',
-        ) for item in cls.objects.filter(user=user).order_by('acquired_at', 'id')]
+        ) for item in active.order_by('acquired_at', 'id')]
 
 
 class PermanentVipCampaign(models.Model):
