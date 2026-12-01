@@ -11,7 +11,13 @@ from django.conf import settings
 from django.core.cache import cache
 
 
-WEATHER_STYLES = frozenset({'weather-ink', 'weather-print', 'weather-paper', 'weather-pixel'})
+WEATHER_FRAME_STYLES = frozenset({'weather-ink', 'weather-print', 'weather-paper', 'weather-pixel'})
+WEATHER_BACKGROUND_TITLES = {
+    'weather-dunhuang': ('敦煌壁画', 'Dunhuang Murals'),
+    'weather-persian': ('波斯细密画', 'Persian Miniatures'),
+    'weather-mosaic': ('古罗马马赛克', 'Roman Mosaic'),
+}
+WEATHER_BACKGROUND_STYLES = WEATHER_FRAME_STYLES | WEATHER_BACKGROUND_TITLES.keys()
 WEATHER_TTL = 900
 ATLAS = Path(__file__).with_name('data') / 'home_city_atlas.json.gz'
 
@@ -108,28 +114,12 @@ def locate_place(latitude, longitude, language):
     return None
 
 
-def weather_kind(code):
-    if code == 0:
-        return 'clear'
-    if code in (1, 2, 3):
-        return 'cloudy'
-    if code in (45, 48):
-        return 'fog'
-    if code in (71, 73, 75, 77, 85, 86):
-        return 'snow'
-    if code in (95, 96, 99):
-        return 'storm'
-    if code in (51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82):
-        return 'rain'
-    return None
-
-
-def city_weather(place_id, *, refresh=False):
+def city_weather(place_id):
     if not place_id:
         return None
-    key = f'home-city-weather:v1:{place_id}'
+    key = f'home-city-weather:v2:{place_id}'
     cached = cache.get(key)
-    if cached is not None or not refresh:
+    if cached is not None:
         return cached or None
     row = atlas().get(place_id)
     if not row or not cache.add(f'{key}:request', True, timeout=25):
@@ -143,16 +133,12 @@ def city_weather(place_id, *, refresh=False):
         response = requests.get(endpoint, params=parameters, timeout=5)
         response.raise_for_status()
         current = response.json()['current']
-        kind = weather_kind(current['weather_code'])
-        if kind is None or current['is_day'] not in (0, 1):
+        code, is_day = current['weather_code'], current['is_day']
+        if type(code) is not int or not 0 <= code <= 99 or type(is_day) is not int or is_day not in (0, 1):
             raise ValueError('Unexpected weather response')
-        result = {'kind': kind, 'daylight': current['is_day'] == 1, 'expires_at': int(time.time()) + WEATHER_TTL}
+        result = {'code': code, 'daylight': is_day == 1, 'expires_at': int(time.time()) + WEATHER_TTL}
     except (requests.RequestException, ValueError, KeyError, TypeError):
         cache.set(key, {}, timeout=120)
         return None
     cache.set(key, result, timeout=WEATHER_TTL)
     return result
-
-
-def public_avatar_weather(user):
-    return city_weather(user.home_city_id) if user.avatar_frame_style in WEATHER_STYLES else None

@@ -682,14 +682,16 @@ class ChatNotificationPreferenceTests(TestCase):
         self.assertEqual(payload['group_background_theme'], 'paper')
         self.assertTrue(payload['use_personal_background'])
 
-    def test_group_background_rejects_custom_images_and_non_owner_updates(self):
-        custom = self.client.post(
-            f'/chats/group/background?chat_id={self.chat.id}',
-            data=json.dumps({'background_theme': 'custom'}),
-            content_type='application/json',
-            **self.authorization(self.sender),
-        )
-        self.assertIsNone(custom.json()['body'])
+    def test_group_background_rejects_personal_styles_and_non_owner_updates(self):
+        for theme in ('custom', 'weather-dunhuang', 'weather-persian', 'weather-mosaic'):
+            with self.subTest(theme=theme):
+                personal = self.client.post(
+                    f'/chats/group/background?chat_id={self.chat.id}',
+                    data=json.dumps({'background_theme': theme}),
+                    content_type='application/json',
+                    **self.authorization(self.sender),
+                )
+                self.assertIsNone(personal.json()['body'])
 
         non_owner = self.client.post(
             f'/chats/group/background?chat_id={self.chat.id}',

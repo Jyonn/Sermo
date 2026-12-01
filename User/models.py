@@ -639,10 +639,10 @@ class User(models.Model):
         return self
 
     def set_chat_background(self, theme, uri=''):
-        from User.home_city import WEATHER_STYLES
+        from User.home_city import WEATHER_BACKGROUND_STYLES
 
         normalized_theme = self.validators.chat_background_theme(theme)
-        if normalized_theme in WEATHER_STYLES and not self.home_city_id:
+        if normalized_theme in WEATHER_BACKGROUND_STYLES and not self.home_city_id:
             raise UserErrors.HOME_CITY_REQUIRED
         if normalized_theme != self.chat_background_theme:
             self.require_capability(f'menu.personalization.background.use.{normalized_theme}')
@@ -662,7 +662,7 @@ class User(models.Model):
 
     def set_personalization(self, **values):
         from TravelMap.unlocks import CITY_BUBBLE_RULES, city_bubble_requirement, unlocked_city_bubble_styles
-        from User.home_city import WEATHER_STYLES
+        from User.home_city import WEATHER_FRAME_STYLES
 
         fields = ['chat_bubble_style', 'avatar_frame_style']
         if values.get('profile_card_theme') is not None:
@@ -687,7 +687,7 @@ class User(models.Model):
                 setattr(self, field, bool(values[field]))
                 continue
             normalized = self.validators.personalization(field, values[field])
-            if field == 'avatar_frame_style' and normalized in WEATHER_STYLES and not self.home_city_id:
+            if field == 'avatar_frame_style' and normalized in WEATHER_FRAME_STYLES and not self.home_city_id:
                 raise UserErrors.HOME_CITY_REQUIRED
             if normalized != getattr(self, field):
                 capability_group = {
@@ -1301,8 +1301,6 @@ class User(models.Model):
         return self.calculate_growth(save=False)
 
     def tiny_json(self):
-        from User.home_city import public_avatar_weather
-
         payload = self.dictify(
             'name', 'user_id', 'official', 'operator', 'avatar_type', 'avatar_uri', 'avatar_cache_key', 'is_permanent_vip',
             'chat_bubble_style', 'avatar_frame_style', 'statement_card_style', 'growth_level',
@@ -1310,7 +1308,6 @@ class User(models.Model):
         )
         from User.birthday import public_birthday_until
         payload['birthday_until'] = public_birthday_until(self)
-        payload['avatar_weather'] = public_avatar_weather(self)
         payload['permanent_vip_slot'] = self.permanent_vip_slot()
         payload['growth_level_name'] = self._dictify_growth_level_name()
         if self.is_imported_placeholder:
@@ -1333,7 +1330,6 @@ class User(models.Model):
         return self._permanent_vip_slot_cache
 
     def jsonl(self):
-        from User.home_city import public_avatar_weather
         from User.presence import public_presence
 
         payload = self.dictify(
@@ -1355,7 +1351,6 @@ class User(models.Model):
             'avatar_cache_key',
         )
         payload.update(public_presence(self))
-        payload['avatar_weather'] = public_avatar_weather(self)
         from User.birthday import public_birthday_until
         payload['birthday_until'] = public_birthday_until(self)
         payload['growth_level_name'] = self._dictify_growth_level_name()
@@ -1367,7 +1362,6 @@ class User(models.Model):
         return payload
 
     def json_friend(self, viewer=None):
-        from User.home_city import public_avatar_weather
         from User.presence import friend_presence
 
         payload = self.dictify(
@@ -1385,7 +1379,6 @@ class User(models.Model):
             'avatar_cache_key',
         )
         payload.update(friend_presence(self, viewer))
-        payload['avatar_weather'] = public_avatar_weather(self)
         from User.birthday import public_birthday_until
         payload['birthday_until'] = public_birthday_until(self)
         payload['growth_level'] = self.growth_level
@@ -1455,7 +1448,7 @@ class User(models.Model):
 
     def json_me(self):
         from Activity.record_shop import bubble_preferences_payload
-        from User.home_city import place_payload, public_avatar_weather
+        from User.home_city import place_payload
 
         payload = self.dictify(
             'name',
@@ -1496,7 +1489,6 @@ class User(models.Model):
             else ''
         )
         payload['home_city'] = place_payload(self.home_city_id, self.language) if self.home_city_id else None
-        payload['avatar_weather'] = public_avatar_weather(self)
         payload['growth'] = self.calculate_growth()
         payload['welcome_message_count'] = self.welcome_message_templates.count()
         payload['resource_inventory'] = UserResourceInventory.payload_for(self)

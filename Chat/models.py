@@ -176,12 +176,14 @@ class Chat(models.Model):
         return self.dictify(*fields, *(['last_message'] if include_last_message else []))
 
     def set_group_background(self, operator: User, theme: str):
+        from User.home_city import WEATHER_BACKGROUND_STYLES
+
         if not self.group or self.submission:
             raise ChatErrors.NOT_GROUP_CHAT(chat=self.id)
         if not self.is_owner(operator):
             raise ChatErrors.FORBIDDEN
         normalized_theme = operator.validators.chat_background_theme(theme) if theme else ''
-        if normalized_theme == 'custom':
+        if normalized_theme == 'custom' or normalized_theme in WEATHER_BACKGROUND_STYLES:
             raise ChatErrors.FORBIDDEN
         if normalized_theme != self.group_background_theme:
             if normalized_theme:

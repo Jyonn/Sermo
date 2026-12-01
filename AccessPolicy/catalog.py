@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 
 from User.growth import ACTIVITY_PERSONALIZATION, CHAT_BACKGROUND_LEVELS, PERSONALIZATION_LEVELS
-from User.home_city import WEATHER_STYLES
+from User.home_city import WEATHER_BACKGROUND_TITLES, WEATHER_FRAME_STYLES
 
 
 @dataclass(frozen=True)
@@ -111,9 +111,13 @@ register('menu.personalization.bubble', '聊天气泡', 'Chat bubbles', 'menu.pe
 register('menu.personalization.frame', '头像框', 'Avatar frames', 'menu.personalization', 'portrait')
 register('menu.personalization.statement', '发言外观', 'Statement appearance', 'menu.personalization', 'view_agenda')
 
-for style in sorted(WEATHER_STYLES):
+for style in sorted(WEATHER_FRAME_STYLES):
     register(f'menu.personalization.frame.use.{style}', style, style, 'menu.personalization.frame', 'portrait', asset_key=style)
     register(f'menu.personalization.background.use.{style}', style, style, 'menu.personalization.background', 'wallpaper', asset_key=style)
+
+for style, (title, title_en) in WEATHER_BACKGROUND_TITLES.items():
+    register(f'menu.personalization.background.use.{style}', title, title_en,
+             'menu.personalization.background', 'wallpaper', asset_key=style)
 
 for background in CHAT_BACKGROUND_LEVELS:
     register(

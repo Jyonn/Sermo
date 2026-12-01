@@ -4,7 +4,7 @@ from django.utils.translation import gettext_lazy as _
 
 from smartdjango import Error, Code
 from User.growth import MUSIC_PROFILE_UNLOCK_LEVELS, RETIRED_AVATAR_FRAMES, RETIRED_PROFILE_CARDS
-from User.home_city import WEATHER_STYLES
+from User.home_city import WEATHER_BACKGROUND_STYLES, WEATHER_FRAME_STYLES
 from utils.space_slug import is_reserved_space_slug
 
 
@@ -161,7 +161,7 @@ class UserValidator:
     CHAT_BACKGROUND_THEMES = {
         'default', 'paper', 'mint', 'comic', 'bauhaus', 'dragon', 'zen', 'mosaic', 'newsprint',
         'aurora-sky', 'hologram', 'frienden-night', 'frienden-garden', 'starry-night', 'noir-film', 'custom', 'explorer-duality',
-    } | WEATHER_STYLES
+    } | WEATHER_BACKGROUND_STYLES
     PERSONALIZATION_OPTIONS = {
         'chat_bubble_style': {
             'default', 'comic', 'vip', 'zen', 'hero', 'dragon', 'bauhaus', 'mosaic',
@@ -172,7 +172,7 @@ class UserValidator:
         'avatar_frame_style': {
             'none', 'orbit', 'aurora', 'polaroid', 'papercut', 'mechanical',
             'niko-run', 'fufu-wave', 'xiaobai-run', 'vip', 'spider-web', 'explorer-conan',
-        } | WEATHER_STYLES,
+        } | WEATHER_FRAME_STYLES,
         'statement_card_style': {
             'default', 'editorial', 'mosaic', 'hero', 'comic', 'receipt', 'vip', 'niko', 'fufu',
         },

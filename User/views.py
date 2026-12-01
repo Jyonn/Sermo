@@ -1097,14 +1097,14 @@ class ChatBackgroundView(View):
         UserParams.chat_background_key,
     )
     def post(self, request: Request):
-        from User.home_city import WEATHER_STYLES
+        from User.home_city import WEATHER_BACKGROUND_STYLES
 
         theme = request.json.chat_background_theme
         uri = ''
         if theme == 'custom':
             key = validate_chat_background_key(request.json.chat_background_key)
             uri = avatar_uri_for_key(key)
-        if theme in WEATHER_STYLES:
+        if theme in WEATHER_BACKGROUND_STYLES:
             with transaction.atomic():
                 user = User.objects.select_for_update().get(pk=request.user.pk)
                 user.set_chat_background(theme)

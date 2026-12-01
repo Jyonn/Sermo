@@ -14,8 +14,8 @@ class HomeCityTests(TestCase):
         self.user = User.create(space=space, name='Member', language='zh-CN')
         self.headers = {'HTTP_AUTHORIZATION': f"Bearer {get_login_token(self.user)['auth']}"}
         self.route = '/users/me/home-city'
-        cache.delete('home-city-weather:v1:CN-CITY-3301')
-        cache.delete('home-city-weather:v1:CN-CITY-3301:request')
+        cache.delete('home-city-weather:v2:CN-CITY-3301')
+        cache.delete('home-city-weather:v2:CN-CITY-3301:request')
 
     def post(self, route, body):
         return self.client.post(route, body, content_type='application/json', **self.headers)
@@ -42,15 +42,19 @@ class HomeCityTests(TestCase):
 
     def test_city_is_required_on_both_save_routes_and_removal_resets_both(self):
         frame = {'chat_bubble_style': 'default', 'avatar_frame_style': 'weather-ink'}
-        wallpaper = {'theme': 'weather-paper'}
+        wallpapers = ['weather-dunhuang', 'weather-persian', 'weather-mosaic']
         frame_route = '/users/me/personalization'
         wallpaper_route = '/users/me/chat-background'
         self.assertEqual(self.post(frame_route, frame).status_code, 400)
-        self.assertEqual(self.post(wallpaper_route, wallpaper).status_code, 400)
+        self.assertEqual(self.post(wallpaper_route, {'theme': wallpapers[0]}).status_code, 400)
         me = self.post(self.route, {'id': 'CN-CITY-3301', 'latitude': 123}).json()['body']
         self.assertEqual(me['home_city']['id'], 'CN-CITY-3301')
         self.assertEqual(self.post(frame_route, frame).status_code, 200)
-        self.assertEqual(self.post(wallpaper_route, wallpaper).status_code, 200)
+        for theme in wallpapers:
+            with self.subTest(theme=theme):
+                response = self.post(wallpaper_route, {'theme': theme})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()['body']['chat_background_theme'], theme)
         self.user.refresh_from_db()
         self.assertNotIn('home_city', self.user.tiny_json())
         cleared = self.client.delete(self.route, **self.headers).json()['body']
@@ -64,7 +68,8 @@ class HomeCityTests(TestCase):
         get.return_value = Mock()
         get.return_value.json.return_value = {'current': {'weather_code': 85, 'is_day': 0}}
         weather = self.client.get(self.route + '/weather', **self.headers).json()['body']
-        self.assertEqual(weather['kind'], 'snow')
+        self.assertEqual(weather['code'], 85)
+        self.assertNotIn('kind', weather)
         self.assertFalse(weather['daylight'])
         self.assertEqual(self.client.get(self.route + '/weather', **self.headers).json()['body'], weather)
         get.assert_called_once()
@@ -73,6 +78,16 @@ class HomeCityTests(TestCase):
         self.assertEqual(params['longitude'], round(params['longitude'], 2))
         self.post('/users/me/personalization', {'chat_bubble_style': 'default', 'avatar_frame_style': 'weather-ink'})
         self.user.refresh_from_db()
-        public = self.user.tiny_json()
-        self.assertEqual(public['avatar_weather'], weather)
-        self.assertNotIn('home_city', public)
+        for public in (self.user.tiny_json(), self.user.jsonl(), self.user.json_friend()):
+            self.assertNotIn('avatar_weather', public)
+            self.assertNotIn('home_city', public)
+
+    @patch('User.home_city.requests.get')
+    def test_forecast_only_uses_the_authenticated_accounts_city(self, get):
+        self.post(self.route, {'id': 'CN-CITY-3301'})
+        get.return_value.json.return_value = {'current': {'weather_code': 97, 'is_day': 1}}
+        self.assertNotEqual(self.client.get(self.route + '/weather').status_code, 200)
+        weather = self.client.get(self.route + '/weather', {'id': 'US-CA'}, **self.headers).json()['body']
+        self.assertEqual(weather['code'], 97)
+        self.assertTrue(weather['daylight'])
+        self.assertAlmostEqual(get.call_args.kwargs['params']['latitude'], 30.27, places=1)

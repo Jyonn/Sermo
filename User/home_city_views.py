@@ -6,7 +6,7 @@ from django.utils.translation import gettext_lazy as _
 from django.views import View
 from smartdjango import Code, Error
 
-from User.home_city import WEATHER_STYLES, city_weather, locate_place, place_payload, search_places
+from User.home_city import WEATHER_BACKGROUND_STYLES, WEATHER_FRAME_STYLES, city_weather, locate_place, place_payload, search_places
 from User.models import User
 from utils import auth
 
@@ -44,10 +44,10 @@ class HomeCityView(View):
             user = User.objects.select_for_update().get(pk=request.user.pk)
             fields = ['home_city_id']
             user.home_city_id = ''
-            if user.avatar_frame_style in WEATHER_STYLES:
+            if user.avatar_frame_style in WEATHER_FRAME_STYLES:
                 user.avatar_frame_style = 'none'
                 fields.append('avatar_frame_style')
-            if user.chat_background_theme in WEATHER_STYLES:
+            if user.chat_background_theme in WEATHER_BACKGROUND_STYLES:
                 user.chat_background_theme = 'default'
                 fields.append('chat_background_theme')
             user.save(update_fields=fields)
@@ -68,4 +68,4 @@ class HomeCityLocationView(View):
 class HomeCityWeatherView(View):
     @auth.require_user
     def get(self, request):
-        return city_weather(request.user.home_city_id, refresh=True)
+        return city_weather(request.user.home_city_id)
