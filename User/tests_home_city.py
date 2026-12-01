@@ -40,6 +40,17 @@ class HomeCityTests(TestCase):
         for invalid in ('somewhere', {'latitude': 31, 'longitude': 121}):
             self.assertEqual(self.post(self.route, {'id': invalid}).status_code, 400)
 
+    @patch('User.home_city_views.city_weather', return_value=None)
+    def test_missing_locations_and_weather_have_successful_private_empty_results(self, weather):
+        missing_place = self.post(self.route + '/location', {'latitude': 0, 'longitude': 0})
+        self.post(self.route, {'id': 'CN-CITY-3301'})
+        missing_weather = self.client.get(self.route + '/weather', **self.headers)
+        weather.assert_called_once_with('CN-CITY-3301')
+        for response in (missing_place, missing_weather):
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response['Cache-Control'], 'private, no-store')
+            self.assertIsNone(response.json()['body'])
+
     def test_city_is_required_on_both_save_routes_and_removal_resets_both(self):
         frame = {'chat_bubble_style': 'default', 'avatar_frame_style': 'weather-ink'}
         wallpapers = ['weather-dunhuang', 'weather-persian', 'weather-mosaic']

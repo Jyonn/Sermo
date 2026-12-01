@@ -2,6 +2,7 @@ import json
 import math
 
 from django.db import transaction
+from django.http import JsonResponse
 from django.utils.translation import gettext_lazy as _
 from django.views import View
 from smartdjango import Code, Error
@@ -22,6 +23,12 @@ def _body(request):
     if not isinstance(value, dict):
         raise INVALID
     return value
+
+
+def _private_result(value):
+    response = JsonResponse({'message': 'OK', 'code': 200, 'identifier': 'OK', 'body': value})
+    response['Cache-Control'] = 'private, no-store'
+    return response
 
 
 class HomeCityView(View):
@@ -62,10 +69,10 @@ class HomeCityLocationView(View):
         if not all(type(value) in (int, float) and abs(value) <= bound and math.isfinite(value)
                    for value, bound in zip(coordinates, (90, 180))):
             raise INVALID
-        return locate_place(*coordinates, request.user.language)
+        return _private_result(locate_place(*coordinates, request.user.language))
 
 
 class HomeCityWeatherView(View):
     @auth.require_user
     def get(self, request):
-        return city_weather(request.user.home_city_id)
+        return _private_result(city_weather(request.user.home_city_id))
