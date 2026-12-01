@@ -8,7 +8,7 @@ from django.views import View
 from smartdjango import Code, Error
 
 from Chat.models import Chat, ChatPurposeChoice, ChatTypeChoice
-from User.home_city import WEATHER_BACKGROUND_STYLES, WEATHER_FRAME_STYLES, city_weather, locate_place, place_payload, search_places
+from User.home_city import WEATHER_BACKGROUND_STYLES, city_weather, locate_place, place_payload, search_places
 from User.models import User
 from utils import auth
 
@@ -52,9 +52,6 @@ class HomeCityView(View):
             user = User.objects.select_for_update().get(pk=request.user.pk)
             fields = ['home_city_id']
             user.home_city_id = ''
-            if user.avatar_frame_style in WEATHER_FRAME_STYLES:
-                user.avatar_frame_style = 'none'
-                fields.append('avatar_frame_style')
             if user.chat_background_theme in WEATHER_BACKGROUND_STYLES:
                 user.chat_background_theme = 'default'
                 fields.append('chat_background_theme')

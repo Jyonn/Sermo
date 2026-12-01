@@ -11,13 +11,13 @@ from django.conf import settings
 from django.core.cache import cache
 
 
-WEATHER_FRAME_STYLES = frozenset({'weather-ink', 'weather-print', 'weather-paper', 'weather-pixel'})
+LEGACY_WEATHER_BACKGROUND_STYLES = frozenset({'weather-ink', 'weather-print', 'weather-paper', 'weather-pixel'})
 WEATHER_BACKGROUND_TITLES = {
     'weather-dunhuang': ('敦煌壁画', 'Dunhuang Murals'),
     'weather-persian': ('波斯细密画', 'Persian Miniatures'),
     'weather-mosaic': ('古罗马马赛克', 'Roman Mosaic'),
 }
-WEATHER_BACKGROUND_STYLES = WEATHER_FRAME_STYLES | WEATHER_BACKGROUND_TITLES.keys()
+WEATHER_BACKGROUND_STYLES = LEGACY_WEATHER_BACKGROUND_STYLES | WEATHER_BACKGROUND_TITLES.keys()
 WEATHER_TTL = 900
 ATLAS = Path(__file__).with_name('data') / 'home_city_atlas.json.gz'
 

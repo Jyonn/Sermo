@@ -8,6 +8,7 @@ from django.test import TestCase
 
 from Space.models import Space
 from User.growth import RETIRED_AVATAR_FRAMES
+from User.home_city import LEGACY_WEATHER_BACKGROUND_STYLES
 from User.models import User, UserFeatureDiscovery, UserResourceInventory
 from utils.auth import get_login_token
 
@@ -21,7 +22,7 @@ class RetiredAppearanceTests(TestCase):
         active = User.create(space=self.space, name='Another listener')
         User.objects.filter(pk=active.pk).update(avatar_frame_style='orbit', profile_card_theme='mayday')
         migration = import_module('User.migrations.0104_retire_music_appearances')
-        for frame in RETIRED_AVATAR_FRAMES:
+        for frame in RETIRED_AVATAR_FRAMES - LEGACY_WEATHER_BACKGROUND_STYLES:
             with self.subTest(frame=frame):
                 User.objects.filter(pk=self.user.pk).update(avatar_frame_style=frame, profile_card_theme='she')
                 migration.reset_retired_appearances(apps, SimpleNamespace(connection=connection))
@@ -31,6 +32,23 @@ class RetiredAppearanceTests(TestCase):
         active.refresh_from_db()
         self.assertEqual(active.avatar_frame_style, 'orbit')
         self.assertEqual(active.profile_card_theme, 'mayday')
+
+    def test_weather_frame_retirement_preserves_background_and_city(self):
+        migration = import_module('User.migrations.0106_retire_weather_avatar_frames')
+        for frame in LEGACY_WEATHER_BACKGROUND_STYLES:
+            with self.subTest(frame=frame):
+                User.objects.filter(pk=self.user.pk).update(
+                    avatar_frame_style=frame, chat_background_theme=frame, home_city_id='CN-CITY-3301',
+                )
+                migration.remove_weather_frames(apps, SimpleNamespace(connection=connection))
+                self.user.refresh_from_db()
+                self.assertEqual(self.user.avatar_frame_style, 'none')
+                self.assertEqual(self.user.chat_background_theme, frame)
+                self.assertEqual(self.user.home_city_id, 'CN-CITY-3301')
+        User.objects.filter(pk=self.user.pk).update(avatar_frame_style='orbit')
+        migration.remove_weather_frames(apps, SimpleNamespace(connection=connection))
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.avatar_frame_style, 'orbit')
 
     def test_cached_selections_fall_back_and_old_inventory_is_hidden(self):
         UserResourceInventory.grant(self.user, 'frame', 'frame.gem', 'gem')

@@ -53,16 +53,16 @@ class HomeCityTests(TestCase):
             self.assertEqual(response['Cache-Control'], 'private, no-store')
             self.assertIsNone(response.json()['body'])
 
-    def test_city_is_required_on_both_save_routes_and_removal_resets_both(self):
+    def test_city_is_required_for_wallpapers_and_removal_preserves_avatar_frame(self):
         frame = {'chat_bubble_style': 'default', 'avatar_frame_style': 'weather-ink'}
         wallpapers = ['weather-dunhuang', 'weather-persian', 'weather-mosaic']
         frame_route = '/users/me/personalization'
         wallpaper_route = '/users/me/chat-background'
-        self.assertEqual(self.post(frame_route, frame).status_code, 400)
+        self.assertEqual(self.post(frame_route, frame).json()['body']['avatar_frame_style'], 'none')
         self.assertEqual(self.post(wallpaper_route, {'theme': wallpapers[0]}).status_code, 400)
         me = self.post(self.route, {'id': 'CN-CITY-3301', 'latitude': 123}).json()['body']
         self.assertEqual(me['home_city']['id'], 'CN-CITY-3301')
-        self.assertEqual(self.post(frame_route, frame).status_code, 200)
+        User.objects.filter(pk=self.user.pk).update(avatar_frame_style='orbit')
         for theme in wallpapers:
             with self.subTest(theme=theme):
                 response = self.post(wallpaper_route, {'theme': theme})
@@ -72,7 +72,7 @@ class HomeCityTests(TestCase):
         self.assertNotIn('home_city', self.user.tiny_json())
         cleared = self.client.delete(self.route, **self.headers).json()['body']
         self.assertIsNone(cleared['home_city'])
-        self.assertEqual(cleared['avatar_frame_style'], 'none')
+        self.assertEqual(cleared['avatar_frame_style'], 'orbit')
         self.assertEqual(cleared['chat_background_theme'], 'default')
 
     @patch('User.home_city.requests.get')

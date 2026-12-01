@@ -1,5 +1,6 @@
 import re
 from dataclasses import dataclass
+from User.home_city import LEGACY_WEATHER_BACKGROUND_STYLES
 
 
 GROWTH_THRESHOLDS = [
@@ -128,7 +129,7 @@ CHAT_BACKGROUND_LEVELS = {
     'custom': 8,
 }
 
-RETIRED_AVATAR_FRAMES = frozenset({'joker-xue', 'khalil-fong', 'gem', 'eason-chan'})
+RETIRED_AVATAR_FRAMES = frozenset({'joker-xue', 'khalil-fong', 'gem', 'eason-chan'}) | LEGACY_WEATHER_BACKGROUND_STYLES
 RETIRED_PROFILE_CARDS = frozenset({'she'})
 
 

@@ -662,7 +662,6 @@ class User(models.Model):
 
     def set_personalization(self, **values):
         from TravelMap.unlocks import CITY_BUBBLE_RULES, city_bubble_requirement, unlocked_city_bubble_styles
-        from User.home_city import WEATHER_FRAME_STYLES
 
         fields = ['chat_bubble_style', 'avatar_frame_style']
         if values.get('profile_card_theme') is not None:
@@ -687,8 +686,6 @@ class User(models.Model):
                 setattr(self, field, bool(values[field]))
                 continue
             normalized = self.validators.personalization(field, values[field])
-            if field == 'avatar_frame_style' and normalized in WEATHER_FRAME_STYLES and not self.home_city_id:
-                raise UserErrors.HOME_CITY_REQUIRED
             if normalized != getattr(self, field):
                 capability_group = {
                     'chat_bubble_style': 'bubble',
