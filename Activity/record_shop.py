@@ -31,6 +31,7 @@ SINGERS = {
     'david': ('陶喆', '陶吉吉', 'David Tao', 'Tao Zhe'),
     'jj': ('林俊杰', 'JJ Lin', 'Lin Junjie'),
 }
+ARTISTS_WITHOUT_ALBUM_BUBBLES = frozenset({'jay', 'leehom', 'david', 'jj'})
 WOMEN_SINGERS = {
     'jolin': ('蔡依林', 'Jolin', 'Jolin Tsai', 'JOLIN蔡依林'),
     'stefanie': ('孙燕姿', '孫燕姿', 'Stefanie Sun', 'Yanzi Sun', 'Sun Yanzi'),
@@ -396,7 +397,7 @@ def decorate_message(message):
     if not portrait:
         return
     previous = None
-    if artist != 'jj' and message.type != MessageTypeChoice.CHRONELLE_INVITE:
+    if artist not in ARTISTS_WITHOUT_ALBUM_BUBBLES and message.type != MessageTypeChoice.CHRONELLE_INVITE:
         previous = Message.visible_in_chat(message.chat).filter(id__lt=message.id).order_by('-id').only(
             'id', 'type', 'user_id', 'created_at', 'appearance',
         ).first()

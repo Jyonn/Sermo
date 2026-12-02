@@ -189,37 +189,41 @@ class RecordShopTests(TestCase):
     def test_calendar_card_keeps_equipped_portrait_and_starts_a_new_bubble_group(self):
         portrait = 'https://example.test/test.webp'
         self.campaign.config.update(
-            albums={'jay': [dict(id='rare-album', probability=1)]},
-            portraits={'jay': portrait},
+            roster='women',
+            albums={'jolin': [dict(id='rare-album', probability=1)]},
+            portraits={'jolin': portrait},
         )
         self.campaign.save(update_fields=['config'])
-        award(self.run, self.user, 'share', 'jay:testing', 30)
-        claim_singer(self.campaign.key, self.user, 'jay')
-        set_equipped_singer(self.user, 'jay')
+        award(self.run, self.user, 'share', 'jolin:testing', 30)
+        claim_singer(self.campaign.key, self.user, 'jolin')
+        set_equipped_singer(self.user, 'jolin')
         Friendship.objects.create(space=self.space, user_low=self.user, user_high=self.other, status=FriendshipStatusChoice.ACCEPTED)
         chat = Chat.get_or_create_direct(self.user, self.other)
         for kind in (MessageTypeChoice.TEXT, MessageTypeChoice.CHRONELLE_INVITE, MessageTypeChoice.TEXT):
             message = Message.objects.create(chat=chat, user=self.user, type=kind, content='{}')
             decorate_message(message)
-            self.assertEqual(message.appearance['record_shop'], {'artist': 'jay', 'portrait': portrait})
+            self.assertEqual(message.appearance['record_shop'], {'artist': 'jolin', 'portrait': portrait})
         self.assertFalse(RecordShopDiscovery.objects.exists())
 
-    def test_jj_felt_messages_do_not_draw_albums_or_medals(self):
-        portrait = 'https://example.test/jj.webp'
+    def test_bubbles_using_reference_art_do_not_draw_albums_or_medals(self):
+        portrait = 'https://example.test/portrait.webp'
         self.campaign.config.update(
-            albums={'jj': [dict(id='jj-example', tier='obsidian', probability=1)]},
-            portraits={'jj': portrait},
+            albums={artist: [dict(id=f'{artist}-example', tier='obsidian', probability=1)] for artist in SINGERS},
+            portraits={artist: portrait for artist in SINGERS},
         )
         self.campaign.save(update_fields=['config'])
         award(self.run, self.user, 'share', 'jj:testing', 30)
-        claim_singer(self.campaign.key, self.user, 'jj')
-        set_equipped_singer(self.user, 'jj')
+        progress = UserActivityProgress.objects.get(user=self.user, campaign=self.campaign)
+        RecordShopPreference.objects.create(progress=progress, singers=list(SINGERS))
         chat = Chat.objects.create(space=self.space, chat_type=ChatTypeChoice.GROUP, created_by=self.user)
-        for content in ('第一条', '第二条'):
-            message = Message.objects.create(chat=chat, user=self.user, type=MessageTypeChoice.TEXT, content=content)
-            decorate_message(message)
-            message.refresh_from_db()
-            self.assertEqual(message.appearance['record_shop'], {'artist': 'jj', 'portrait': portrait})
+        for artist in SINGERS:
+            with self.subTest(artist=artist):
+                set_equipped_singer(self.user, artist)
+                for content in ('第一条', '第二条'):
+                    message = Message.objects.create(chat=chat, user=self.user, type=MessageTypeChoice.TEXT, content=content)
+                    decorate_message(message)
+                    message.refresh_from_db()
+                    self.assertEqual(message.appearance['record_shop'], {'artist': artist, 'portrait': portrait})
         self.assertFalse(RecordShopDiscovery.objects.exists())
         self.assertFalse(RecordShopAnnouncement.objects.exists())
 
@@ -228,14 +232,15 @@ class RecordShopTests(TestCase):
         self.space.group_square_enabled = True
         self.space.save(update_fields=['admin_phone_verified_at', 'group_square_enabled'])
         self.campaign.config.update(
-            albums={'jay': [dict(id='rare-album', tier='obsidian', name='珍藏', title='示例曲',
+            roster='women',
+            albums={'jolin': [dict(id='rare-album', tier='obsidian', name='珍藏', title='示例曲',
                                 probability=1, cover='https://example.test/cover.jpg', clip='https://example.test/clip.m4a')]},
-            portraits={'jay': 'https://example.test/test.webp'},
+            portraits={'jolin': 'https://example.test/test.webp'},
         )
         self.campaign.save(update_fields=['config'])
-        award(self.run, self.user, 'share', 'jay:testing', 30)
-        claim_singer(self.campaign.key, self.user, 'jay')
-        set_equipped_singer(self.user, 'jay')
+        award(self.run, self.user, 'share', 'jolin:testing', 30)
+        claim_singer(self.campaign.key, self.user, 'jolin')
+        set_equipped_singer(self.user, 'jolin')
         chat = Chat.objects.create(space=self.space, chat_type=ChatTypeChoice.GROUP, created_by=self.user)
         first = Message.objects.create(chat=chat, user=self.user, type=MessageTypeChoice.TEXT, content='第一条')
         decorate_message(first)
@@ -257,7 +262,7 @@ class RecordShopTests(TestCase):
         medals = self.client.get('/square/medals', **auth)
         self.assertEqual(medals.status_code, 200)
         card, = medals.json()['body']
-        self.assertEqual(card['artist'], 'jay')
+        self.assertEqual(card['artist'], 'jolin')
         self.assertEqual(card['album'], {key: announcement.album_snapshot['album'][key]
                                          for key in ('id', 'name', 'title', 'tier', 'cover')})
         self.assertEqual(card['user']['user_id'], self.user.id)
@@ -456,13 +461,13 @@ class RecordShopTests(TestCase):
         self.assertEqual([len(women.config['albums'][artist]) for artist in ROSTERS['women']], [16, 12, 15, 14])
 
     def test_a_later_rare_draw_earns_space_medal_without_replaying_personal_first_discovery(self):
-        album = dict(id='jay-studio', tier='diamond', name='Studio', title='Track', probability=1,
+        album = dict(id='jolin-studio', tier='diamond', name='Studio', title='Track', probability=1,
                      cover='https://example.test/cover.webp', clip='https://example.test/song.m4a')
-        self.campaign.config.update(albums={'jay': [album]}, portraits={'jay': 'https://example.test/portrait.webp'})
+        self.campaign.config.update(roster='women', albums={'jolin': [album]}, portraits={'jolin': 'https://example.test/portrait.webp'})
         self.campaign.save(update_fields=['config'])
-        award(self.run, self.user, 'share', 'jay:track', 30)
-        claim_singer(self.campaign.key, self.user, 'jay')
-        set_equipped_singer(self.user, 'jay')
+        award(self.run, self.user, 'share', 'jolin:track', 30)
+        claim_singer(self.campaign.key, self.user, 'jolin')
+        set_equipped_singer(self.user, 'jolin')
         progress = UserActivityProgress.objects.get(user=self.user, campaign=self.campaign)
         RecordShopDiscovery.objects.create(progress=progress, album_id=album['id'], discovered_at=timezone.now())
         chat = Chat.objects.create(space=self.space, chat_type=ChatTypeChoice.GROUP, created_by=self.user)
