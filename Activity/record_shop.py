@@ -396,7 +396,7 @@ def decorate_message(message):
     if not portrait:
         return
     previous = None
-    if message.type != MessageTypeChoice.CHRONELLE_INVITE:
+    if artist != 'jj' and message.type != MessageTypeChoice.CHRONELLE_INVITE:
         previous = Message.visible_in_chat(message.chat).filter(id__lt=message.id).order_by('-id').only(
             'id', 'type', 'user_id', 'created_at', 'appearance',
         ).first()

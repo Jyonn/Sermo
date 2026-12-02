@@ -204,6 +204,25 @@ class RecordShopTests(TestCase):
             self.assertEqual(message.appearance['record_shop'], {'artist': 'jay', 'portrait': portrait})
         self.assertFalse(RecordShopDiscovery.objects.exists())
 
+    def test_jj_felt_messages_do_not_draw_albums_or_medals(self):
+        portrait = 'https://example.test/jj.webp'
+        self.campaign.config.update(
+            albums={'jj': [dict(id='jj-example', tier='obsidian', probability=1)]},
+            portraits={'jj': portrait},
+        )
+        self.campaign.save(update_fields=['config'])
+        award(self.run, self.user, 'share', 'jj:testing', 30)
+        claim_singer(self.campaign.key, self.user, 'jj')
+        set_equipped_singer(self.user, 'jj')
+        chat = Chat.objects.create(space=self.space, chat_type=ChatTypeChoice.GROUP, created_by=self.user)
+        for content in ('第一条', '第二条'):
+            message = Message.objects.create(chat=chat, user=self.user, type=MessageTypeChoice.TEXT, content=content)
+            decorate_message(message)
+            message.refresh_from_db()
+            self.assertEqual(message.appearance['record_shop'], {'artist': 'jj', 'portrait': portrait})
+        self.assertFalse(RecordShopDiscovery.objects.exists())
+        self.assertFalse(RecordShopAnnouncement.objects.exists())
+
     def test_first_cover_creates_one_medal_without_an_official_post(self):
         self.space.admin_phone_verified_at = timezone.now()
         self.space.group_square_enabled = True
