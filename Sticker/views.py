@@ -2,7 +2,7 @@ from django.http import HttpResponseRedirect
 from django.views import View
 from smartdjango import OK, analyse
 
-from Message.models import Message, MessageTypeChoice
+from Message.models import MessageTypeChoice
 from Sticker.models import StickerAsset, UserSticker
 from Sticker.params import StickerParams
 from Sticker.validators import StickerErrors
@@ -32,9 +32,13 @@ class StickerView(View):
         if not message.chat.has_active_member(request.user):
             raise StickerErrors.NOT_ACCESSIBLE
         try:
+            if message.media_resource_id:
+                mime_type = message.media_resource.asset.mime_type
+            else:
+                mime_type = message._parse_payload(message.content).get('mime_type') or ''
             asset, _ = StickerAsset.from_source_uri(
                 message.source_media_uri(),
-                mime_type=(message._parse_payload(message.content).get('mime_type') or ''),
+                mime_type=mime_type,
             )
         except Exception:
             raise StickerErrors.DOWNLOAD_FAILED

@@ -1,5 +1,7 @@
-from unittest.mock import patch
+import hashlib
+import json
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from django.core.management import call_command
 from django.test import TestCase
@@ -7,7 +9,7 @@ from django.utils import timezone
 
 from Chat.models import Chat
 from Friendship.models import Friendship, FriendshipStatusChoice
-from Message.models import Message, MessageTypeChoice
+from Message.models import MediaAsset, MediaResource, Message, MessageTypeChoice
 from Space.models import Space
 from Sticker.models import StickerAsset, UserSticker, UserStickerUsage
 from User.models import User
@@ -127,6 +129,43 @@ class StickerPaginationTests(TestCase):
             ),
         )
         return Chat.get_or_create_direct(self.user, self.other)
+
+    def test_collect_image_sticker_from_current_and_legacy_messages(self):
+        chat = self.create_direct_chat()
+        source = 'https://example.test/frienden/messages/image/'
+        media = MediaAsset.objects.create(
+            source_key='frienden/messages/image/animated.webp',
+            source_uri=f'{source}animated.webp',
+            kind=MediaAsset.KIND_IMAGE,
+            mime_type='image/webp',
+            status=MediaAsset.STATUS_READY,
+        )
+        resource = MediaResource.objects.create(owner=self.other, asset=media, kind=MediaAsset.KIND_IMAGE)
+        current = Message.objects.create(
+            chat=chat, user=self.other, type=MessageTypeChoice.IMAGE, media_resource=resource, content='',
+        )
+        legacy = Message.objects.create(
+            chat=chat, user=self.other, type=MessageTypeChoice.IMAGE,
+            content=json.dumps({'uri': f'{source}legacy.png', 'mime_type': 'image/png'}),
+        )
+
+        for message, mime_type in ((current, 'image/webp'), (legacy, 'image/png')):
+            with self.subTest(message=message.id), \
+                 patch.object(User, 'require_capability'), \
+                 patch('Sticker.models.sign_private_download_url', side_effect=lambda uri: uri), \
+                 patch('Sticker.models.requests.get') as download:
+                image = f'test image: {mime_type}'.encode()
+                download.return_value.iter_content.return_value = [image]
+                response = self.client.post(
+                    '/stickers/', {'message_id': message.id}, content_type='application/json', **self.authorization(),
+                )
+
+                self.assertEqual(response.status_code, 200, response.content)
+                download.assert_called_once_with(message.source_media_uri(), stream=True, timeout=20)
+                asset = UserSticker.objects.get(user=self.user, asset__content_hash=hashlib.sha256(image).hexdigest()).asset
+                self.assertEqual(asset.storage_key, message.source_media_key())
+                self.assertEqual(asset.mime_type, mime_type)
+                self.assertEqual(asset.file_size, len(image))
 
     def test_my_stickers_return_stable_pages(self):
         for index in range(5):
