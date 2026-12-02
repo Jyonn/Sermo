@@ -127,23 +127,23 @@ class EmailCodeView(View):
             security = PlatformAdminSecurity.primary()
             security = PlatformAdminSecurity.objects.select_for_update().get(id=security.id)
             if credentials.has_password(security):
-                return dict(expires_in=600, masked_email=_mask_email(email))
+                return dict(expires_in=600, masked_email=_mask_email(email), password_setup_required=False)
             now = timezone.now()
             recent = PlatformAdminEmailCode.objects.filter(
                 email=email,
                 created_at__gte=now - datetime.timedelta(seconds=45),
             ).exists()
             if recent:
-                return dict(expires_in=600, masked_email=_mask_email(email))
+                return dict(expires_in=600, masked_email=_mask_email(email), password_setup_required=True)
             code = f'{secrets.randbelow(1_000_000):06d}'
             PlatformAdminEmailCode.objects.create(
                 email=email,
                 code=code,
                 expires_at=now + datetime.timedelta(minutes=10),
             )
-        send_verification_mail(email, code, 10, 'FRIENDEN 超级管理员登录', language='zh-CN', recipient_name='FRIENDEN 管理员')
+        send_verification_mail(email, code, 10, 'FRIENDEN 管理员首次设置密码', language='zh-CN', recipient_name='FRIENDEN 管理员')
         _audit(request, 'auth.code_sent', summary='平台管理员验证码已发送')
-        return dict(expires_in=600, masked_email=_mask_email(email))
+        return dict(expires_in=600, masked_email=_mask_email(email), password_setup_required=True)
 
 
 def _mask_email(email):
@@ -159,28 +159,37 @@ class LoginView(View):
         method = _value(data, 'method')
         with transaction.atomic():
             security = PlatformAdminSecurity.objects.select_for_update().get(pk=PlatformAdminSecurity.primary().pk)
+            has_password = credentials.has_password(security)
+            if method == 'password' and not has_password:
+                raise PlatformAdminErrors.PASSWORD_SETUP_REQUIRED
             if not security.login_window or now - security.login_window >= datetime.timedelta(minutes=5):
                 security.login_window, security.login_attempts = now, 0
             if security.login_attempts >= 8:
                 return JsonResponse({'identifier': 'PLATFORM_ADMIN@RATE_LIMITED', 'message': '尝试次数较多，请稍后重试。'}, status=429)
 
             valid = False
+            error = PlatformAdminErrors.CODE_INVALID
             if method == 'password' and credentials.verify_password(security, _value(data, 'password')):
                 if security.mfa_enabled:
                     return dict(mfa_required=True, challenge=credentials.issue_challenge(security))
                 valid = True
-            elif (method in ('totp', 'recovery') and security.mfa_enabled and credentials.has_password(security)
+            elif (method in ('totp', 'recovery') and security.mfa_enabled and has_password
                   and credentials.verify_challenge(security, _value(data, 'challenge'))):
                 valid = _consume_admin_factor(security, method, _value(data, 'code'))
-            elif method == 'enroll' and not credentials.has_password(security):
+                error = PlatformAdminErrors.MFA_INVALID
+            elif method == 'enroll' and not has_password:
                 password, email_code = _value(data, 'password'), _value(data, 'email_code')
                 if credentials.valid_new_password(password) and isinstance(email_code, str) and len(email_code) == 6:
                     code = PlatformAdminEmailCode.objects.select_for_update().filter(
                         email=email, code=email_code, consumed_at__isnull=True, expires_at__gt=now,
                     ).order_by('-id').first()
-                    valid = bool(code) and (not security.mfa_enabled or _consume_admin_factor(
-                        security, _value(data, 'factor_method'), _value(data, 'code'),
-                    ))
+                    valid = bool(code)
+                    if valid and security.mfa_enabled:
+                        factor = _value(data, 'code')
+                        if not isinstance(factor, str) or not factor.strip():
+                            raise PlatformAdminErrors.MFA_REQUIRED
+                        valid = _consume_admin_factor(security, _value(data, 'factor_method'), factor)
+                        error = PlatformAdminErrors.MFA_INVALID
                     if valid:
                         code.consumed_at = now
                         code.save(update_fields=['consumed_at'])
@@ -195,7 +204,7 @@ class LoginView(View):
                 security.save()
                 _audit(request, 'auth.login', summary='平台管理员登录')
                 return dict(**auth.get_platform_admin_token(email, security.auth_epoch), mfa_enabled=security.mfa_enabled)
-        raise PlatformAdminErrors.CODE_INVALID
+        raise error
 
 
 def _consume_admin_factor(security, method, code):

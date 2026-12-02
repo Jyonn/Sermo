@@ -167,6 +167,45 @@ class PlatformAdminSecurityTests(TestCase):
         self.assertIsNotNone(PlatformAdminEmailCode.objects.get().consumed_at)
         self.assertTrue(PlatformAuditLog.objects.filter(action='auth.login').exists())
 
+    def test_legacy_admin_is_directed_to_first_password_setup(self):
+        security = PlatformAdminSecurity.primary()
+        security.mfa_enabled = True
+        security.save(update_fields=['mfa_enabled'])
+        response = self.client.post('/platform-admin/login', {
+            'email': 'admin@example.com', 'method': 'password', 'password': self.password,
+        }, content_type='application/json')
+        self.assertEqual(response.json()['identifier'], 'PLATFORMADMIN@PASSWORD_SETUP_REQUIRED')
+        security.refresh_from_db()
+        self.assertEqual(security.login_attempts, 0)
+
+    def test_enrollment_prompts_for_bound_factor_only_after_valid_email_code(self):
+        security = PlatformAdminSecurity.primary()
+        security.mfa_enabled = True
+        security.recovery_code_hashes = [security.hash_recovery_code('test-enrollment-recovery')]
+        security.save(update_fields=['mfa_enabled', 'recovery_code_hashes'])
+        email_code = PlatformAdminEmailCode.objects.create(
+            email='admin@example.com', code='123456', expires_at=timezone.now() + datetime.timedelta(minutes=5),
+        )
+        payload = {'email': 'admin@example.com', 'method': 'enroll', 'email_code': email_code.code, 'password': self.password}
+
+        def login(**overrides):
+            return self.client.post('/platform-admin/login', {**payload, **overrides}, content_type='application/json').json()
+
+        self.assertEqual(login(email_code='654321')['identifier'], 'PLATFORMADMIN@CODE_INVALID')
+        self.assertEqual(login()['identifier'], 'PLATFORMADMIN@MFA_REQUIRED')
+        self.assertEqual(login(factor_method='recovery', code='incorrect')['identifier'], 'PLATFORMADMIN@MFA_INVALID')
+        email_code.refresh_from_db()
+        security.refresh_from_db()
+        self.assertIsNone(email_code.consumed_at)
+        self.assertFalse(security.password_hash)
+        authorized = login(factor_method='recovery', code='test-enrollment-recovery')
+        self.assertIn('auth', authorized['body'])
+        email_code.refresh_from_db()
+        security.refresh_from_db()
+        self.assertIsNotNone(email_code.consumed_at)
+        self.assertEqual(security.recovery_code_hashes, [])
+        self.assertNotIn('auth', login(method='password')['body'])
+
     def test_platform_admin_can_grant_and_revoke_qq_binding(self):
         space = Space.objects.create(name='QQ Space', slug='qq-space', email='qq@example.com')
         token = auth.get_platform_admin_token('admin@example.com')['auth']
