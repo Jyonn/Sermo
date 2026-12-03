@@ -87,11 +87,16 @@ def _public_board(key, table, own):
     choices = None
     if pending and own_key in pending['offers'] and own_key not in pending['votes'] and not own.trustee:
         choices = pending['offers'][own_key]
-    visible_melds = [[dict(kind=meld['kind'], tiles=(meld['tiles'] if position == own.position and same_player
+    win = board.get('win') if table.status == 'finished' else None
+    winner = win['position'] if win else None
+    visible_melds = [[dict(kind=meld['kind'], tiles=(meld['tiles'] if position == winner
+                      or (position == own.position and same_player)
                       or meld['kind'] != 'concealed_kong' else [None] * 4)) for meld in melds]
                      for position, melds in enumerate(board['melds'])]
     return dict(**common, drawn=board['drawn'] if board['turn'] == own.position else None, dealer=board['dealer'],
                 wall_count=len(board['wall']), rivers=board['rivers'], melds=visible_melds,
+                last_discard=board.get('last_discard'),
+                win=dict(**win, hand=board['hands'][winner]) if win else None,
                 own_choices=mahjong.own_choices(board, own.position) if playing and not own.trustee else [],
                 pending=dict(source=pending['source'], tile=pending['tile'], kind=pending['kind'],
                              decision=board['decision'], choices=choices) if pending else None)

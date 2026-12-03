@@ -1,4 +1,4 @@
-"""Short-lived preset messages for players seated in the same room."""
+"""Short-lived voice and reaction events for players seated in the same room."""
 from datetime import timedelta
 
 from django.db import transaction
@@ -12,7 +12,9 @@ from Activity.table_activity import TABLE_MODES, activity_run, room_code
 
 COMMON_PHRASES = ('hello', 'wait', 'good_play', 'close', 'thanks', 'next_round')
 CARD_PHRASES = ('good_hand', 'your_turn')
-EXTRA_PHRASES = {**dict.fromkeys(TABLE_MODES, CARD_PHRASES), 'number_duel': ('your_call', 'your_guess')}
+EXTRA_PHRASES = {**dict.fromkeys(TABLE_MODES, (*CARD_PHRASES, 'hurry', 'well_played', 'my_bad')),
+                 'number_duel': ('your_call', 'your_guess')}
+REACTIONS = ('egg', 'applause', 'tea')
 LIFETIME = 8
 COOLDOWN = 3
 EVENT_LIMIT = 12
@@ -51,11 +53,19 @@ def can_send_at(room, now):
 def visible_voice(room, members, user_id, now):
     enabled = len(members) > 1 and user_id in members and can_send_at(room, now)
     stamp = now.timestamp()
-    messages = [
-        {key: event[key] for key in ('id', 'user_id', 'phrase', 'sent_at')}
-        for event in (room.quick_voice_events or [])
-        if event['sent_at'] + LIFETIME > stamp and event['user_id'] in members and user_id in event['audience']
-    ] if enabled else []
+    messages = []
+    if enabled:
+        for event in room.quick_voice_events or []:
+            if event['sent_at'] + LIFETIME <= stamp or event['user_id'] not in members or user_id not in event['audience']:
+                continue
+            message = {key: event[key] for key in ('id', 'user_id', 'sent_at')}
+            if 'reaction' in event:
+                if event['target_user_id'] not in members:
+                    continue
+                message.update(reaction=event['reaction'], target_user_id=event['target_user_id'])
+            else:
+                message['phrase'] = event['phrase']
+            messages.append(message)
     return dict(enabled=enabled, now=stamp, messages=messages)
 
 
@@ -81,21 +91,28 @@ def room_members(mode, run, code, user):
 def send_voice(key, user, data):
     if not isinstance(data, dict):
         raise QuickVoiceErrors.INVALID
-    phrase = data.get('phrase')
-    if not isinstance(phrase, str):
-        raise QuickVoiceErrors.INVALID
-
     code = room_code(data.get('code'))
     run = activity_run(key, user, (*TABLE_MODES, 'number_duel'))
     if not run or not code:
         raise QuickVoiceErrors.UNAVAILABLE
     mode = run.campaign.config['mode']
-    if phrase not in (*COMMON_PHRASES, *EXTRA_PHRASES[mode]):
-        raise QuickVoiceErrors.INVALID
+    reaction = data.get('reaction')
+    if reaction is None:
+        phrase = data.get('phrase')
+        if phrase not in (*COMMON_PHRASES, *EXTRA_PHRASES[mode]):
+            raise QuickVoiceErrors.INVALID
+        content = {'phrase': phrase}
+    else:
+        target = data.get('target_user_id')
+        if mode not in TABLE_MODES or reaction not in REACTIONS or type(target) is not int or target == user.pk:
+            raise QuickVoiceErrors.INVALID
+        content = {'reaction': reaction, 'target_user_id': target}
 
     room, members = room_members(mode, run, code, user)
     now = timezone.now()
     if not room or user.pk not in members or len(members) < 2 or not can_send_at(room, now):
+        raise QuickVoiceErrors.UNAVAILABLE
+    if reaction is not None and target not in members:
         raise QuickVoiceErrors.UNAVAILABLE
     stamp = now.timestamp()
     history = room.quick_voice_events or []
@@ -104,7 +121,7 @@ def send_voice(key, user, data):
         raise QuickVoiceErrors.COOLDOWN
 
     event_id = history[-1]['id'] + 1 if history else 1
-    recent.append(dict(id=event_id, user_id=user.pk, phrase=phrase, sent_at=stamp, audience=members))
+    recent.append(dict(id=event_id, user_id=user.pk, sent_at=stamp, audience=members, **content))
     room.quick_voice_events = recent[-EVENT_LIMIT:]
     room.save(update_fields=['quick_voice_events'])
     return visible_voice(room, members, user.pk, now)

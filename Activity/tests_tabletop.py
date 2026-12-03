@@ -53,6 +53,17 @@ class TabletopRulesTests(SimpleTestCase):
             mahjong.vote(board, seat, 0, board['decision'])
         self.assertEqual(board['outcome'], 'discard_win')
         self.assertEqual(board['scores'], [-3, 0, 0, 3])
+        self.assertEqual(board['last_discard'], dict(source=0, tile=0))
+        self.assertEqual(board['win'], dict(position=3, source=0, tile=0))
+        self.assertIn(0, board['hands'][3])
+
+    def test_self_draw_retains_the_exact_tile_that_won(self):
+        board = mahjong.start('standard', 0)
+        board['hands'][0] = [rank * 4 + copy for rank in range(7) for copy in range(2)]
+        board['drawn'] = 25
+        mahjong.own_action(board, 0, 0)
+        self.assertEqual(board['outcome'], 'self_draw')
+        self.assertEqual(board['win'], dict(position=0, source=None, tile=25))
 
     def test_classic_bomb_does_not_multiply_the_round_score(self):
         board = shuangkou.start('classic', 0)

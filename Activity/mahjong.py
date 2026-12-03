@@ -61,14 +61,15 @@ def start(_mode, dealer):
     return board
 
 
-def _settle(board, winner=None, source=None, outcome='draw'):
+def _settle(board, winner=None, source=None, outcome='draw', tile=None):
     scores = [0] * 4
     if winner is not None:
         scores = [-1] * 4 if source is None else [0] * 4
         if source is not None:
             scores[source] = -3
         scores[winner] = 3
-    board.update(turn=None, winners=[] if winner is None else [winner], scores=scores, outcome=outcome)
+    board.update(turn=None, winners=[] if winner is None else [winner], scores=scores, outcome=outcome,
+                 win=dict(position=winner, source=source, tile=tile) if winner is not None else None)
 
 
 def _draw(board, position, replacement=False):
@@ -122,7 +123,7 @@ def own_choices(board, position):
         return []
     hand = board['hands'][position]
     melds = board['melds'][position]
-    options = [dict(kind='hu')] if winning(hand, len(melds)) else []
+    options = [dict(kind='hu')] if board['drawn'] is not None and winning(hand, len(melds)) else []
     if board['wall']:
         counts = Counter(map(face, hand))
         options.extend(dict(kind='concealed_kong', face=rank) for rank, count in counts.items() if count == 4)
@@ -148,6 +149,7 @@ def discard(board, position, tile):
         raise ValueError('cards')
     hand.remove(tile)
     board['rivers'][position].append(tile)
+    board['last_discard'] = dict(source=position, tile=tile)
     _open_claim(board, position, tile, 'discard')
 
 
@@ -158,7 +160,7 @@ def own_action(board, position, index):
     option = choices[index]
     kind = option['kind']
     if kind == 'hu':
-        _settle(board, position, outcome='self_draw')
+        _settle(board, position, outcome='self_draw', tile=board['drawn'])
         return
     rank = option['face']
     hand = board['hands'][position]
@@ -206,7 +208,7 @@ def settle_claims(board):
     if kind == 'hu':
         board['hands'][position].append(tile)
         board['hands'][position].sort()
-        _settle(board, position, source, 'rob_kong' if pending['kind'] == 'added_kong' else 'discard_win')
+        _settle(board, position, source, 'rob_kong' if pending['kind'] == 'added_kong' else 'discard_win', tile=tile)
         return
     tiles = _take(board['hands'][position], option['faces'])
     board['melds'][position].append(dict(kind=kind, tiles=sorted([*tiles, tile]), source=source))

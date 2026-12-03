@@ -88,6 +88,23 @@ class GameQuickVoiceTests(TestCase):
         self.assertTrue(joined['quick_voice']['enabled'])
         self.assertEqual(joined['quick_voice']['messages'], [])
 
+    def test_reaction_targets_a_seated_player_without_changing_game_state(self):
+        table = self.table()
+        data = {'code': table['code'], 'reaction': 'egg'}
+        with self.assertRaises(type(QuickVoiceErrors.INVALID)):
+            send_voice('landlord', self.host, {**data, 'target_user_id': self.host.pk})
+        with self.assertRaises(type(QuickVoiceErrors.UNAVAILABLE)):
+            send_voice('landlord', self.host, {**data, 'target_user_id': self.observer.pk})
+        sent = send_voice('landlord', self.host, {**data, 'target_user_id': self.guest.pk})
+        event, = sent['messages']
+        self.assertEqual((event['user_id'], event['reaction'], event['target_user_id']), (self.host.pk, 'egg', self.guest.pk))
+        self.assertNotIn('audience', event)
+        with self.assertRaises(type(QuickVoiceErrors.COOLDOWN)):
+            send_voice('landlord', self.host, {'code': table['code'], 'phrase': 'hurry'})
+        guest = LandlordService.lobby('landlord', self.guest, table['code'])['table']
+        self.assertEqual(guest['quick_voice']['messages'], sent['messages'])
+        self.assertEqual((guest['version'], guest['deadline']), (table['version'], table['deadline']))
+
     def test_both_four_player_games_and_duel_share_the_same_payload(self):
         for key in ('shuangkou', 'mahjong'):
             with self.subTest(key=key):
