@@ -1151,3 +1151,9 @@ msgstr "收到来电。"
 
 msgid "{name} is calling you."
 msgstr "{name} 邀请你通话。"
+
+msgid "%(actor)s asked you to share your city"
+msgstr "%(actor)s 请求提供你的城市"
+
+msgid "%(actor)s asked for the city to use for chat weather"
+msgstr "%(actor)s 发起了天气城市请求"

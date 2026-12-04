@@ -1496,11 +1496,9 @@ class ChatReadState(models.Model):
 
     @classmethod
     def unread_count(cls, chat: Chat, user: User):
-        from Message.models import Message, MessageTypeChoice
+        from Message.models import Message
         last_read_at = cls.get_last_read_at(chat, user)
-        unread_messages = Message.visible_for_user(chat, user).exclude(
-            user=user,
-        ).exclude(type=MessageTypeChoice.SYSTEM)
+        unread_messages = Message.chat_activity(Message.visible_for_user(chat, user).exclude(user=user))
         if last_read_at is None:
             return unread_messages.count()
         if chat.submission:
@@ -1534,6 +1532,7 @@ class ChatUserPreference(models.Model):
     notifications_muted = models.BooleanField(default=False)
     unread_badge_muted = models.BooleanField(default=False)
     use_personal_background = models.BooleanField(default=False)
+    weather_city = models.JSONField(default=dict, blank=True, null=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

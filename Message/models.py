@@ -1213,9 +1213,16 @@ class Message(models.Model):
         return message
 
     @classmethod
+    def chat_activity(cls, queryset):
+        return queryset.filter(
+            ~Q(type=MessageTypeChoice.SYSTEM)
+            | Q(type=MessageTypeChoice.SYSTEM, content__startswith='{"kind":"system","event":"weather_city_request",')
+        )
+
+    @classmethod
     def latest_preview_for_user(cls, chat: Chat, user: User = None):
         queryset = cls.visible_for_user(chat, user) if user is not None else cls.visible_in_chat(chat)
-        return queryset.exclude(type=MessageTypeChoice.SYSTEM).select_related(
+        return cls.chat_activity(queryset).select_related(
             'media_resource__asset__audio_transcript',
         ).order_by('-created_at').first()
 
@@ -1238,6 +1245,11 @@ class Message(models.Model):
         with override(language):
             names = _('、').join(member_names)
             event = payload.get('event')
+            if event == 'weather_city_request':
+                recipient = payload.get('weather_city_recipient_id')
+                if getattr(viewer, 'pk', None) == recipient:
+                    return _('%(actor)s asked you to share your city') % dict(actor=actor)
+                return _('%(actor)s asked for the city to use for chat weather') % dict(actor=actor)
             if event == 'bgm_entrance':
                 return _('%(actor)s entered the chat with “%(song)s”') % dict(actor=actor, song=str(payload.get('song_title') or ''))
             if event == 'blocked_word_request':

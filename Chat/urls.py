@@ -1,6 +1,7 @@
 from django.urls import path
 from Chat.voice_views import VoiceCapabilityView, VoiceCurrentView, VoiceCreateView, VoiceActionView, VoiceWebhookView, VoiceMediaAdmissionView
 from User.home_city_views import ChatPeerWeatherView
+from Chat.weather_city import ChatWeatherCityView, ChatWeatherRequestView, ChatWeatherResponseView
 
 from Chat.views import (
     ChatListView,
@@ -36,6 +37,9 @@ urlpatterns = [
     path('', ChatListView.as_view(), name='chat_list'),
     path('direct', DirectChatView.as_view(), name='direct_chat'),
     path('<int:chat_id>/peer-weather', ChatPeerWeatherView.as_view(), name='chat_peer_weather'),
+    path('<int:chat_id>/weather-city', ChatWeatherCityView.as_view(), name='chat_weather_city'),
+    path('<int:chat_id>/weather-city/request', ChatWeatherRequestView.as_view(), name='chat_weather_request'),
+    path('<int:chat_id>/weather-city/request/<int:message_id>', ChatWeatherResponseView.as_view(), name='chat_weather_response'),
     path('group', GroupChatView.as_view(), name='group_chat'),
     path('group/name', GroupChatNameView.as_view(), name='group_chat_name'),
     path('group/background', GroupChatBackgroundView.as_view(), name='group_chat_background'),
