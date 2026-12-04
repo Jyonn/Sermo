@@ -1,8 +1,11 @@
 import json
+from datetime import timedelta
 
 from django.test import TestCase
 from django.utils import timezone
 
+from Activity.models import ActivityCampaign, ActivityService, RecordShopDiscovery
+from Activity.record_shop import award, claim_singer, set_equipped_singer
 from Chat.models import Chat
 from Friendship.models import Friendship
 from Message.models import ForwardBundleItem, MediaAsset, MediaResource, Message, MessageTypeChoice
@@ -63,6 +66,53 @@ class MessageForwardingTests(TestCase):
         source.remove()
         self.assertFalse(forwarded.is_deleted)
         self.assertEqual(forwarded.media_resource.asset_id, asset.id)
+
+    def test_individual_forward_joins_the_senders_felt_series(self):
+        album = dict(id='jj-example', name='示例专辑', title='示例曲', tier='gold',
+                     cover='https://example.com/jj.webp', probability=1)
+        campaign = ActivityCampaign.objects.create(
+            key='record-shop', title='回声唱片铺', event_key='record-shop.share', duration_seconds=30 * 86400,
+            config={'mode': 'record_shop', 'portraits': {'jj': 'https://example.com/jj-doll.webp'}, 'albums': {'jj': [album]}},
+        )
+        run = ActivityService.claim_for_space(campaign, self.space, timezone.now() - timedelta(days=1))
+        award(run, self.user, 'share', 'jj:testing', 30)
+        claim_singer(campaign.key, self.user, 'jj')
+        set_equipped_singer(self.user, 'jj')
+        source = Message.objects.create(
+            chat=self.source_chat, user=self.peer, type=MessageTypeChoice.TEXT, content='猪是这样想的',
+            appearance={'record_shop': {'artist': 'jj', 'portrait': 'https://example.com/source.webp'}},
+        )
+        first = Message.create(self.target_chat, self.user, MessageTypeChoice.TEXT, '测试1', client_message_id='device-1')
+
+        response = self.post_forward([source.id], 'individual')
+        self.assertEqual(response.status_code, 200, response.content)
+        delivery = response.json()['body']['messages'][0]['message']
+        third = Message.create(self.target_chat, self.user, MessageTypeChoice.TEXT, '哈哈3', client_message_id='device-2')
+
+        self.assertEqual(delivery['record_shop'], first.appearance['record_shop'])
+        latest = list(reversed(Message.latest(self.target_chat, 3, user=self.target_peer)))
+        self.assertEqual([message['message_id'] for message in latest], [first.id, delivery['message_id'], third.id])
+        self.assertEqual([message['record_shop']['series_start_id'] for message in latest], [first.id] * 3)
+        self.assertEqual([message['record_shop']['album']['id'] for message in latest], ['jj-example'] * 3)
+        self.assertFalse(RecordShopDiscovery.objects.exists())
+
+    def test_individual_forward_preserves_source_singer_without_an_equipped_singer(self):
+        album = dict(id='jay-example', name='唱片', title='试听', tier='gold', cover='https://example.com/jay.webp')
+        source = Message.objects.create(
+            chat=self.source_chat, user=self.peer, type=MessageTypeChoice.TEXT, content='原来的主题气泡',
+            appearance={'record_shop': {
+                'artist': 'jay', 'portrait': 'https://example.com/jay-doll.webp',
+                'album': album, 'series_start_id': 999, 'first': True,
+            }},
+        )
+
+        response = self.post_forward([source.id], 'individual')
+        self.assertEqual(response.status_code, 200, response.content)
+        delivery = response.json()['body']['messages'][0]['message']
+        self.assertEqual(delivery['record_shop'], {
+            'artist': 'jay', 'portrait': 'https://example.com/jay-doll.webp',
+            'album': album, 'series_start_id': delivery['message_id'],
+        })
 
     def test_bundle_keeps_snapshot_after_original_is_recalled(self):
         self.peer.chat_bubble_style = 'comic'

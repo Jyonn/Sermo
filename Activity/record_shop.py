@@ -399,19 +399,31 @@ def equipped_message_bubble(chat, user, *, felt_only=False, lock_felt=False):
     return preference
 
 
-def decorate_message(message, preference=UNRESOLVED_PREFERENCE):
+def decorate_message(message, preference=UNRESOLVED_PREFERENCE, *, forwarded_source=None):
     from Message.models import Message, MessageTypeChoice
 
     if message.is_anonymous:
         return
     if preference is UNRESOLVED_PREFERENCE:
         preference = equipped_message_bubble(message.chat, message.user)
+    source_album = None
     if preference is None:
-        return
-    progress = preference.progress
-    run = progress.space_activity
-    artist = preference.equipped
-    portrait = run.campaign.config.get('portraits', {}).get(artist)
+        if forwarded_source is None or forwarded_source.is_anonymous or message.chat.submission or message.user.is_official:
+            return
+        snapshot = forwarded_source.appearance.get('record_shop') or {}
+        artist = snapshot.get('artist')
+        if artist not in SINGERS and artist not in WOMEN_SINGERS:
+            return
+        portrait = snapshot.get('portrait')
+        source_album = snapshot.get('album')
+        albums = []
+    else:
+        progress = preference.progress
+        run = progress.space_activity
+        artist = preference.equipped
+        config = run.campaign.config
+        portrait = config.get('portraits', {}).get(artist)
+        albums = config.get('albums', {}).get(artist, [])
     if not portrait:
         return
     is_felt = artist in FELT_ARTISTS
@@ -434,7 +446,6 @@ def decorate_message(message, preference=UNRESOLVED_PREFERENCE):
         == timezone.localdate(previous.created_at, ActivityService.BEIJING_TIMEZONE)
     )
     decoration = {'artist': artist, 'portrait': portrait}
-    albums = run.campaign.config.get('albums', {}).get(artist, [])
     if is_felt:
         start_id = preceding.get('series_start_id') if groupable else None
         decoration['series_start_id'] = start_id or message.id
@@ -446,7 +457,9 @@ def decorate_message(message, preference=UNRESOLVED_PREFERENCE):
             if covers:
                 album, = random.choices(covers, weights=[row['probability'] for row in covers])
                 decoration['album'] = public_album(album)
-    elif groupable and albums:
+            elif source_album and source_album.get('cover'):
+                decoration['album'] = public_album(source_album)
+    elif groupable and albums and forwarded_source is None:
         active = run.is_active(message.created_at)
         if not active:
             owned = set(RecordShopDiscovery.objects.filter(progress=progress).values_list('album_id', flat=True))

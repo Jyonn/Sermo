@@ -1162,7 +1162,9 @@ class Message(models.Model):
             payload(source.type, cls._parse_payload(source.content), user, require_access=True)
         from Activity.record_shop import decorate_message, equipped_message_bubble
         with transaction.atomic():
-            preference = equipped_message_bubble(chat, user, felt_only=True, lock_felt=True)
+            preference = equipped_message_bubble(chat, user, lock_felt=True)
+            if preference is None and not source.is_anonymous and source.appearance.get('record_shop'):
+                User.objects.select_for_update().only('id').get(pk=user.pk)
             message = cls.objects.create(
                 chat=chat,
                 user=user,
@@ -1170,7 +1172,7 @@ class Message(models.Model):
                 content=source.content,
                 media_resource=source.media_resource.clone_for(user) if source.media_resource_id else None,
             )
-            decorate_message(message, preference)
+            decorate_message(message, preference, forwarded_source=source)
         message._was_created = True
         message._award_interaction_growth()
         MessageEvent.record_created(message)
