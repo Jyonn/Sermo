@@ -284,15 +284,15 @@ class PermanentVipCampaignView(View):
 
 
 class RefreshView(View):
-    @analyse.json(AuthParams.refresh)
+    @analyse.json(AuthParams.refresh, AuthParams.renewal_id)
     def post(self, request: Request):
-        return auth.refresh_login_token(request.json.refresh)
+        return auth.refresh_login_token(request.json.refresh, request.json.renewal_id)
 
 
 class LogoutView(View):
-    @analyse.json(AuthParams.refresh)
+    @analyse.json(AuthParams.refresh, AuthParams.renewal_id)
     def post(self, request: Request):
-        auth.revoke_refresh_token(request.json.refresh)
+        auth.revoke_refresh_token(request.json.refresh, request.json.renewal_id)
         return OK
 
 

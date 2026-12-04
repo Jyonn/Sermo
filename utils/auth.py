@@ -3,8 +3,9 @@ from typing import Optional, Callable
 
 import jwt
 
+from django.db import transaction
 from django.utils import timezone
-from django.utils.crypto import get_random_string
+from django.utils.crypto import get_random_string, salted_hmac
 from django.utils import translation
 from django.utils.translation import gettext_lazy as _
 from oba import Obj
@@ -45,13 +46,14 @@ class Symbols:
 
 ACCESS_EXPIRE_SECONDS = 15 * 60
 REFRESH_EXPIRE_SECONDS = 30 * 24 * 60 * 60
+REFRESH_RETRY_SECONDS = 120
 SPACE_ACCESS_EXPIRE_SECONDS = 24 * 60 * 60
 PLATFORM_ADMIN_ACCESS_EXPIRE_SECONDS = 8 * 60 * 60
 
 
-def _encode_token(data: dict, expire_second: int, token_type: str, jti: Optional[str] = None):
+def _encode_token(data: dict, expire_second: int, token_type: str, jti: Optional[str] = None, issued_at: Optional[float] = None):
     payload = dict(data)
-    payload[Symbols.TIME] = datetime.datetime.now().timestamp()
+    payload[Symbols.TIME] = datetime.datetime.now().timestamp() if issued_at is None else issued_at
     payload[Symbols.EXPIRE] = expire_second
     payload[Symbols.TYPE] = token_type
     if jti:
@@ -138,12 +140,15 @@ def require_platform_admin(func):
 
 
 def get_login_token(user: User):
+    return _session_payload(user, _issue_refresh_token(user))
+
+
+def _session_payload(user: User, refresh_token: str):
     access_token, access_payload = _encode_token(
         user.jwt_json(),
         expire_second=ACCESS_EXPIRE_SECONDS,
         token_type=Symbols.ACCESS,
     )
-    refresh_token = _issue_refresh_token(user)
     return dict(
         auth=access_token,
         refresh=refresh_token,
@@ -179,49 +184,76 @@ def get_platform_admin_token(email, auth_epoch=None):
     return dict(auth=access_token, data=access_payload)
 
 
-def _issue_refresh_token(user: User):
-    jti = get_random_string(32)
+def _refresh_token_value(token: RefreshToken):
+    issued_at = (token.expires_at - datetime.timedelta(seconds=REFRESH_EXPIRE_SECONDS)).timestamp()
     refresh_token, _payload = _encode_token(
-        {'user_id': user.id},
+        {'user_id': token.user_id},
         expire_second=REFRESH_EXPIRE_SECONDS,
         token_type=Symbols.REFRESH,
-        jti=jti,
-    )
-    RefreshToken.objects.create(
-        user=user,
-        jti=jti,
-        expires_at=timezone.now() + datetime.timedelta(seconds=REFRESH_EXPIRE_SECONDS),
+        jti=token.jti,
+        issued_at=issued_at,
     )
     return refresh_token
 
 
-def refresh_login_token(refresh_token: str):
+def _issue_refresh_token(user: User, jti=None):
+    token = RefreshToken.objects.create(
+        user=user,
+        jti=jti or get_random_string(32),
+        expires_at=timezone.now() + datetime.timedelta(seconds=REFRESH_EXPIRE_SECONDS),
+    )
+    return _refresh_token_value(token)
+
+
+def _renewal_successor_jti(jti, renewal_id):
+    if renewal_id is None:
+        return None
+    return salted_hmac('frienden.refresh.renewal', f'{jti}:{renewal_id}', secret=SECRET_KEY, algorithm='sha256').hexdigest()
+
+
+@transaction.atomic
+def refresh_login_token(refresh_token: str, renewal_id=None):
     data = decrypt(refresh_token, expected_type=Symbols.REFRESH)
     jti = data.get(Symbols.JTI)
     if not jti:
         raise AuthErrors.FORMAT(details=_('Missing refresh token id'))
-    token = RefreshToken.objects.filter(jti=jti, user_id=data['user_id']).first()
+    tokens = RefreshToken.objects.select_for_update().filter(user_id=data['user_id'])
+    token = tokens.filter(jti=jti).first()
     if token is None:
         raise AuthErrors.REVOKED
-    if token.revoked_at is not None:
-        raise AuthErrors.REVOKED
-    if token.expires_at <= timezone.now():
-        token.revoke()
+    now = timezone.now()
+    if token.expires_at <= now:
         raise AuthErrors.EXPIRED
+    successor_jti = _renewal_successor_jti(jti, renewal_id)
+    if token.revoked_at is not None:
+        # Retry only the same client operation, while its successor is still valid.
+        if not successor_jti or now - token.revoked_at > datetime.timedelta(seconds=REFRESH_RETRY_SECONDS):
+            raise AuthErrors.REVOKED
+        successor = tokens.filter(jti=successor_jti, revoked_at__isnull=True, expires_at__gt=now).first()
+        if successor is None:
+            raise AuthErrors.REVOKED
+        return _session_payload(User.index(data['user_id']), _refresh_token_value(successor))
     token.revoke()
     user = User.index(data['user_id'])
-    return get_login_token(user)
+    return _session_payload(user, _issue_refresh_token(user, successor_jti))
 
 
-def revoke_refresh_token(refresh_token: str):
+@transaction.atomic
+def revoke_refresh_token(refresh_token: str, renewal_id=None):
     data = decrypt(refresh_token, expected_type=Symbols.REFRESH)
     jti = data.get(Symbols.JTI)
     if not jti:
         return
-    token = RefreshToken.objects.filter(jti=jti, user_id=data['user_id']).first()
+    tokens = RefreshToken.objects.select_for_update().filter(user_id=data['user_id'])
+    token = tokens.filter(jti=jti).first()
     if token is None:
         return
     token.revoke()
+    successor_jti = _renewal_successor_jti(jti, renewal_id)
+    if successor_jti:
+        successor = tokens.filter(jti=successor_jti).first()
+        if successor is not None:
+            successor.revoke()
 
 
 def _is_groupchat_owner(request):

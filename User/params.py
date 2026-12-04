@@ -1,3 +1,5 @@
+import re
+
 from django.utils.translation import gettext_lazy as _
 from smartdjango import Params, Validator
 
@@ -83,6 +85,10 @@ class AuthParams(metaclass=Params):
     refresh = Validator('refresh') \
         .to(str) \
         .bool(lambda x: len(x) > 0, message=_('Empty refresh token'))
+    renewal_id = Validator('renewal_id').null().default(None).bool(
+        lambda value: value is None or (isinstance(value, str) and re.fullmatch(r'[a-f0-9]{32}', value) is not None),
+        message=_('Invalid renewal identifier'),
+    )
     account_user_id = Validator('user_id').to(int)
     switch_ticket = Validator('ticket').to(str).bool(lambda x: len(x.strip()) > 0, message=_('Empty account switch ticket'))
 
