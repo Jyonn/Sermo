@@ -1,7 +1,11 @@
 import json
+from base64 import urlsafe_b64encode
+from hashlib import sha256
 from uuid import UUID
 from zoneinfo import ZoneInfoNotFoundError
 
+from cryptography.fernet import Fernet
+from django.core.signing import BadSignature, TimestampSigner
 from django.db import transaction
 from django.http import JsonResponse
 from django.utils.crypto import constant_time_compare, salted_hmac
@@ -13,11 +17,18 @@ from Chat.models import Chat, ChatPurposeChoice, ChatTypeChoice
 from Chat.research import fail
 from Chat.research_meetings import validate as validate_meeting
 from Message.models import Message, MessageEvent, MessageEventTypeChoice, MessageTypeChoice
-from User.chronelle_account import BindingFailure, credentials, remote, resolve_binding, unpack
+from User.chronelle_account import BindingFailure, config, credentials, remote, resolve_binding, unpack
 from User.chronelle_origins import APP_ORIGINS, authorization_site
 from User.models import ChronelleAccount, NotificationEvent, User
 from utils import auth
 from utils.content_safety import ContentSafetyScene, check_user_text
+
+
+def account_binding(account):
+    if not account:
+        raise BindingFailure('binding_required')
+    _, value = resolve_binding(unpack(account))
+    return value['binding']
 
 
 def invitation_bindings(sender_id, friend_id):
@@ -25,13 +36,7 @@ def invitation_bindings(sender_id, friend_id):
         account.user_id: account
         for account in ChronelleAccount.objects.filter(user_id__in=(sender_id, friend_id))
     }
-    bindings = []
-    for user_id in (sender_id, friend_id):
-        account = accounts.get(user_id)
-        if not account:
-            raise BindingFailure('binding_required')
-        _, value = resolve_binding(unpack(account))
-        bindings.append(value['binding'])
+    bindings = [account_binding(accounts.get(user_id)) for user_id in (sender_id, friend_id)]
     if bindings[0]['subject'] == bindings[1]['subject']:
         raise BindingFailure('duplicate_calendar_identity', 400)
     return bindings
@@ -46,6 +51,29 @@ def invitation_context(sender_id, friend_id, bindings):
 def calendar_groups(base, token):
     groups = remote(base, '/api/oauth/calendar/groups/', method='GET', token=token)
     return [{'id': group['id'], 'name': group['name']} for group in groups]
+
+
+def chat_signer(secret, purpose):
+    return TimestampSigner(key=secret, fallback_keys=[], salt=f'frienden-chronelle-chat-{purpose}-v1')
+
+
+def chat_ticket_cipher(secret):
+    return Fernet(urlsafe_b64encode(sha256(f'frienden-chronelle-chat-ticket-v1:{secret}'.encode()).digest()))
+
+
+def direct_ticket(base, origin, binding, action, key, payload, context, invitation_id=None):
+    client_id, secret, _ = config()
+    claims = {
+        'client_id': client_id, 'origin': origin, 'grant_id': binding['binding_id'],
+        'grant_version': binding['binding_version'], 'action': action, 'key': key,
+        'payload': payload, 'context': context,
+    }
+    if invitation_id:
+        claims['invitation_id'] = invitation_id
+    return {
+        'url': base + '/api/oauth/chat-invitations/', 'client_id': client_id,
+        'ticket': chat_ticket_cipher(secret).encrypt(json.dumps(claims, ensure_ascii=False).encode()).decode(),
+    }
 
 
 def publish_invitation_message(message):
@@ -131,20 +159,30 @@ class ChronelleFriendInvitationView(PrivateInvitationView):
             if not isinstance(context, str) or not constant_time_compare(context, invitation_context(sender_id, user_id, bindings)):
                 raise BindingFailure('binding_superseded')
             check_user_text(request, '\n'.join(proposal[key] for key in ('title', 'description', 'location')), ContentSafetyScene.PROFILE)
-            base, _ = authorization_site(request)
-            organizer = credentials(request.user, base)
+            base, origin = authorization_site(request)
+            direct = request.GET.get('transport') == 'direct'
+            organizer = None if direct else credentials(request.user, base)
             with transaction.atomic():
                 if not friend_relation(request.user, user_id).select_for_update().first():
                     raise BindingFailure('friend_unavailable', 404)
                 current = invitation_bindings(sender_id, user_id)
-                if current != bindings or organizer['binding'] != bindings[0]:
+                if current != bindings or (organizer and organizer['binding'] != bindings[0]):
                     raise BindingFailure('binding_superseded')
                 friend = User.objects.get(pk=user_id, space_id=request.user.space_id, is_deleted=False)
                 chat = Chat.get_or_create_direct(request.user, friend)
                 chat.require_user_message_allowed(request.user)
+                outbound = {**proposal, 'subjects': [bindings[1]['subject']], 'client_id': str(command)}
+                key = f'frienden-chat-{command}'
+                if direct:
+                    context = {
+                        'actor_id': sender_id, 'friend_id': user_id, 'chat_id': chat.pk, 'command': str(command),
+                        'binding_context': invitation_context(sender_id, user_id, bindings),
+                        'proposal': {field: proposal[field] for field in ('title', 'start', 'end', 'timezone')},
+                    }
+                    return direct_ticket(base, origin, bindings[0], 'invite', key, outbound, context)
                 result = remote(
                     base, '/api/oauth/calendar/invitations/', token=organizer['access_token'],
-                    key=f'frienden-chat-{command}', body={**proposal, 'subjects': [bindings[1]['subject']], 'client_id': str(command)},
+                    key=key, body=outbound,
                 )
                 try:
                     invitation_id = str(UUID(result['id']))
@@ -181,6 +219,82 @@ def invitation_detail(event):
         'can_respond': event.get('can_respond') is True,
         'proposal_version': event['proposal_version'],
     }
+
+
+def deliver_response(message, actor, payload, detail, action, version):
+    expected = 'accepted' if action == 'accept' else 'declined'
+    if detail['status'] != expected or detail['proposal_version'] != version:
+        raise BindingFailure('chronelle_unavailable', 503)
+    with transaction.atomic():
+        message = Message.objects.select_for_update().get(pk=message.pk)
+        current = Message._parse_payload(message.content)
+        if message.is_deleted or current.get('invitation_id') != payload['invitation_id']:
+            raise BindingFailure('invitation_unavailable', 404)
+        updates = {
+            key: detail[key] for key in ('title', 'start', 'end', 'timezone', 'all_day', 'status')
+            if detail[key] is not None
+        }
+        updates['response_version'] = version
+        if version >= current.get('response_version', 0) and any(
+            current.get(key) != value for key, value in updates.items()
+        ):
+            message.content = json.dumps({**current, **updates}, ensure_ascii=False)
+            message.save(update_fields=['content'])
+            MessageEvent.objects.create(message=message, chat=message.chat, actor=actor, type=MessageEventTypeChoice.UPDATED)
+        snapshot = {
+            'kind': 'chronelle_invite', 'response_to': message.pk, 'status': detail['status'],
+            **{key: updates.get(key, payload.get(key)) for key in ('title', 'start', 'end', 'timezone', 'all_day')},
+        }
+        reply, created = Message.objects.get_or_create(
+            chat=message.chat, user=actor, client_message_id=f'chronelle-response-{message.pk}-{version}',
+            defaults={'type': MessageTypeChoice.CHRONELLE_INVITE, 'content': json.dumps(snapshot, ensure_ascii=False)},
+        )
+        if created:
+            publish_invitation_message(reply)
+    return detail
+
+
+class ChronelleInvitationReceiptView(PrivateInvitationView):
+    def post(self, request):
+        try:
+            if len(request.body) > 128_000:
+                raise BindingFailure('invalid_request', 413)
+            receipt = json.loads(request.body)['receipt']
+            client_id, secret, _ = config()
+            claims = chat_signer(secret, 'receipt').unsign_object(receipt, max_age=300)
+            if claims['client_id'] != client_id or claims['origin'] not in APP_ORIGINS:
+                raise BindingFailure('invitation_receipt_invalid', 403)
+            context, result = claims['context'], claims['result']
+            actor = User.objects.filter(pk=context['actor_id'], is_deleted=False).first()
+            if actor is None:
+                raise BindingFailure('invitation_unavailable', 404)
+            if claims['action'] == 'invite':
+                with transaction.atomic():
+                    friend_id = context['friend_id']
+                    if not friend_relation(actor, friend_id).select_for_update().first():
+                        raise BindingFailure('friend_unavailable', 404)
+                    current = invitation_bindings(actor.pk, friend_id)
+                    if not constant_time_compare(context['binding_context'], invitation_context(actor.pk, friend_id, current)):
+                        raise BindingFailure('binding_superseded')
+                    friend = User.objects.get(pk=friend_id, space_id=actor.space_id, is_deleted=False)
+                    chat = Chat.get_or_create_direct(actor, friend)
+                    if chat.pk != context['chat_id']:
+                        raise BindingFailure('invitation_unavailable', 404)
+                    invitation_id = str(UUID(result['id']))
+                    message_id = deliver_invitation(
+                        chat, actor, friend_id, UUID(context['command']), invitation_id, context['proposal'],
+                    )
+                return {'id': invitation_id, 'message_id': message_id}
+            if claims['action'] == 'respond':
+                message, payload = chat_invitation(actor, context['message_id'])
+                if actor.pk != payload['recipient_id'] or payload['invitation_id'] != context['invitation_id']:
+                    raise BindingFailure('invitation_unavailable', 403)
+                return deliver_response(message, actor, payload, result, context['response'], context['version'])
+            raise BindingFailure('invitation_receipt_invalid', 403)
+        except BindingFailure as error:
+            return fail(error.code, error.status)
+        except (BadSignature, ValueError, TypeError, KeyError, AttributeError, User.DoesNotExist):
+            return fail('invitation_receipt_invalid', 403)
 
 
 class ChronelleChatInvitationView(PrivateInvitationView):
@@ -222,42 +336,23 @@ class ChronelleChatInvitationView(PrivateInvitationView):
             message, payload = chat_invitation(request.user, message_id)
             if request.user.pk != payload['recipient_id']:
                 raise BindingFailure('invitation_unavailable', 403)
-            base, _ = authorization_site(request)
+            base, origin = authorization_site(request)
+            key = f'frienden-chat-response-{command}'
+            if request.GET.get('transport') == 'direct':
+                binding = account_binding(ChronelleAccount.objects.filter(user_id=request.user.pk).first())
+                context = {
+                    'actor_id': request.user.pk, 'message_id': message.pk, 'invitation_id': payload['invitation_id'],
+                    'response': action, 'version': version,
+                }
+                return direct_ticket(base, origin, binding, 'respond', key, response, context, payload['invitation_id'])
             token = credentials(request.user, base)['access_token']
             result = remote(base, f"/api/oauth/calendar/respond/{payload['invitation_id']}/", token=token,
-                            key=f'frienden-chat-response-{command}', body=response)
+                            key=key, body=response)
             try:
                 detail = invitation_detail(result)
-                expected_status = 'accepted' if action == 'accept' else 'declined'
-                if detail['status'] != expected_status or detail['proposal_version'] != version:
-                    raise ValueError()
             except (ValueError, TypeError, KeyError, AttributeError):
                 raise BindingFailure('chronelle_unavailable', 503)
-            with transaction.atomic():
-                message = Message.objects.select_for_update().get(pk=message.pk)
-                current = Message._parse_payload(message.content)
-                updates = {
-                    key: detail[key] for key in ('title', 'start', 'end', 'timezone', 'all_day', 'status')
-                    if detail[key] is not None
-                }
-                updates['response_version'] = version
-                if version >= current.get('response_version', 0) and any(
-                    current.get(key) != value for key, value in updates.items()
-                ):
-                    message.content = json.dumps({**current, **updates}, ensure_ascii=False)
-                    message.save(update_fields=['content'])
-                    MessageEvent.objects.create(message=message, chat=message.chat, actor=request.user, type=MessageEventTypeChoice.UPDATED)
-                snapshot = {
-                    'kind': 'chronelle_invite', 'response_to': message.pk, 'status': detail['status'],
-                    **{key: updates.get(key, payload.get(key)) for key in ('title', 'start', 'end', 'timezone', 'all_day')},
-                }
-                reply, created = Message.objects.get_or_create(
-                    chat=message.chat, user=request.user, client_message_id=f'chronelle-response-{message.pk}-{version}',
-                    defaults={'type': MessageTypeChoice.CHRONELLE_INVITE, 'content': json.dumps(snapshot, ensure_ascii=False)},
-                )
-                if created:
-                    publish_invitation_message(reply)
-            return detail
+            return deliver_response(message, request.user, payload, detail, action, version)
         except BindingFailure as error:
             return fail(error.code, error.status)
         except (ValueError, TypeError, KeyError, AttributeError):
