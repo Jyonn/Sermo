@@ -176,7 +176,7 @@ class UserValidator:
         'statement_card_style': {
             'default', 'editorial', 'mosaic', 'hero', 'comic', 'receipt', 'vip', 'niko', 'fufu',
         },
-        'profile_card_theme': {'default', 'level-12', 'vip', 'spider-city', 'explorer-romance'} | MUSIC_PROFILE_UNLOCK_LEVELS.keys(),
+        'profile_card_theme': {'default', 'classic', 'level-12', 'vip', 'spider-city', 'explorer-romance'} | MUSIC_PROFILE_UNLOCK_LEVELS.keys(),
     }
     GESTURE_LOCK_MIN_MINUTES = 1
     GESTURE_LOCK_MAX_MINUTES = 30

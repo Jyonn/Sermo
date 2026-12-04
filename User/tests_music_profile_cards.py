@@ -16,6 +16,14 @@ class MusicProfileCardTests(TestCase):
     def equip(self, theme):
         self.user.set_personalization(chat_bubble_style='default', avatar_frame_style='none', profile_card_theme=theme)
 
+    def test_classic_and_default_are_available_without_unlocking(self):
+        self.assertEqual(self.user.profile_card_theme, 'default')
+        for theme in ('classic', 'default'):
+            with self.subTest(theme=theme):
+                self.equip(theme)
+                self.user.refresh_from_db()
+                self.assertEqual(self.user.json_me()['profile_card_theme'], theme)
+
     def test_each_card_requires_its_own_level(self):
         for level, reward in MUSIC_PROFILE_REWARDS.items():
             theme = reward['asset_key']
