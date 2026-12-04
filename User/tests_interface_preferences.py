@@ -94,6 +94,20 @@ class InterfacePreferencesTests(TestCase):
             'christmas_background_override': False,
         })
 
+    def test_birthday_material_keeps_the_ordinary_material_and_can_be_cleared(self):
+        token = f'birthday:{self.member.pk}:2026'
+        self.save({'liquid_glass_material': 'paper'})
+        self.assertEqual(self.save({'liquid_glass_birthday_token': token}).status_code, 200)
+        self.assertEqual(self.client.get(self.url, **self.headers).json()['body']['values'], {
+            'liquid_glass_material': 'paper', 'liquid_glass_birthday_token': token,
+        })
+        self.assertEqual(self.client.get(self.url, **self.headers_for(self.other_member)).json()['body']['values'], {})
+        self.assertEqual(self.save({'liquid_glass_birthday_token': 'birthday:'}).status_code, 400)
+        self.assertEqual(self.save({'liquid_glass_birthday_token': 'christmas:2026'}).status_code, 400)
+        self.assertEqual(self.save({
+            'liquid_glass_material': 'ink', 'liquid_glass_birthday_token': None,
+        }).json()['body']['values'], {'liquid_glass_material': 'ink'})
+
     def test_retired_weave_preferences_switch_to_terrazzo(self):
         self.member.interface_preferences = {'liquid_glass_material': 'weave', 'appearance': 'dark', 'revision': 3}
         self.member.save(update_fields=['interface_preferences'])

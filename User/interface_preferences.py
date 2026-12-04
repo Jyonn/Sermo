@@ -42,6 +42,11 @@ def valid_setting(key, value):
         return isinstance(value, bool)
     if key == 'offline_display_seen':
         return value is True
+    if key == 'liquid_glass_birthday_token':
+        return value is None or (
+            isinstance(value, str) and value.startswith('birthday:')
+            and len(value) > len('birthday:') and TOKEN.fullmatch(value) is not None
+        )
     if key == 'personal_theme':
         return (isinstance(value, dict) and set(value) == {'theme', 'period'}
                 and value['theme'] in THEMES and isinstance(value['period'], str)
@@ -109,7 +114,10 @@ class InterfacePreferencesView(View):
                 if key == 'seen_theme_tokens':
                     updated[key] = list(dict.fromkeys([*saved.get(key, []), *value]))[-MAX_SEEN:]
                 elif operation == 'patch' or key not in saved:
-                    updated[key] = value
+                    if key == 'liquid_glass_birthday_token' and value is None:
+                        updated.pop(key, None)
+                    else:
+                        updated[key] = value
             if updated.get('presence_mode', 'online') != previous_mode:
                 updated.pop('_presence_refresh_at', None)
                 updated.pop('_chronelle_busy_until', None)
