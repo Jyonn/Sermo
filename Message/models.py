@@ -859,6 +859,7 @@ class Message(models.Model):
         return self.visible_for_user(self.chat, user).filter(id=self.id).exists()
 
     @classmethod
+    @transaction.atomic
     def create(cls, chat: Chat, user: User, message_type, content, reply_to=None, client_message_id=None, mention_user_ids=None, media_resource=None, *, flash_image=False, is_anonymous=False, anonymous_token=''):
         if message_type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.FORWARD_BUNDLE, MessageTypeChoice.OFFICIAL_NOTICE, MessageTypeChoice.SUBMISSION_INVITE, MessageTypeChoice.VOICE_CALL, MessageTypeChoice.CHRONELLE_INVITE):
             raise MessageErrors.SYSTEM_MESSAGE_FORBIDDEN
@@ -984,6 +985,8 @@ class Message(models.Model):
                     target_user_id = payload.get('target_user_id')
                     if target_user_id is not None and int(target_user_id) != map_access_viewer.id:
                         raise MessageErrors.MAP_ACCESS_TARGET_INVALID
+            from Activity.record_shop import decorate_message, equipped_message_bubble
+            preference = None if is_anonymous else equipped_message_bubble(chat, user, lock_felt=True)
             try:
                 with transaction.atomic():
                     appearance = {}
@@ -1065,9 +1068,7 @@ class Message(models.Model):
                 from Chat.models import ChatMessageMention
                 token_user_ids = cls.mention_user_ids_from_content(message.content)
                 ChatMessageMention.record(message, token_user_ids or mention_user_ids)
-            if not message.is_anonymous:
-                from Activity.record_shop import decorate_message
-                decorate_message(message)
+            decorate_message(message, preference)
             MessageEvent.record_created(message)
             return message
         raise MessageErrors.NOT_A_MEMBER
@@ -1159,13 +1160,17 @@ class Message(models.Model):
         if source.type in (15, 16, 17, 18):
             from Message.shared_references import payload
             payload(source.type, cls._parse_payload(source.content), user, require_access=True)
-        message = cls.objects.create(
-            chat=chat,
-            user=user,
-            type=source.type,
-            content=source.content,
-            media_resource=source.media_resource.clone_for(user) if source.media_resource_id else None,
-        )
+        from Activity.record_shop import decorate_message, equipped_message_bubble
+        with transaction.atomic():
+            preference = equipped_message_bubble(chat, user, felt_only=True, lock_felt=True)
+            message = cls.objects.create(
+                chat=chat,
+                user=user,
+                type=source.type,
+                content=source.content,
+                media_resource=source.media_resource.clone_for(user) if source.media_resource_id else None,
+            )
+            decorate_message(message, preference)
         message._was_created = True
         message._award_interaction_growth()
         MessageEvent.record_created(message)
@@ -1184,13 +1189,17 @@ class Message(models.Model):
         flash_items = list(bundle.items.filter(message_type=MessageTypeChoice.FLASH_IMAGE).select_related('original_message'))
         if flash_items:
             user.require_capability('chat.message.flash_image')
-        message = cls.objects.create(
-            chat=chat,
-            user=user,
-            type=MessageTypeChoice.FORWARD_BUNDLE,
-            content=json.dumps(dict(kind='forward_bundle'), separators=(',', ':')),
-            forward_bundle=bundle,
-        )
+        from Activity.record_shop import decorate_message, equipped_message_bubble
+        with transaction.atomic():
+            preference = equipped_message_bubble(chat, user, felt_only=True, lock_felt=True)
+            message = cls.objects.create(
+                chat=chat,
+                user=user,
+                type=MessageTypeChoice.FORWARD_BUNDLE,
+                content=json.dumps(dict(kind='forward_bundle'), separators=(',', ':')),
+                forward_bundle=bundle,
+            )
+            decorate_message(message, preference)
         message._was_created = True
         message._award_interaction_growth()
         MessageEvent.record_created(message)

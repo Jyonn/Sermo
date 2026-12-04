@@ -31,7 +31,8 @@ SINGERS = {
     'david': ('陶喆', '陶吉吉', 'David Tao', 'Tao Zhe'),
     'jj': ('林俊杰', 'JJ Lin', 'Lin Junjie'),
 }
-ARTISTS_WITHOUT_ALBUM_BUBBLES = frozenset({'jay', 'leehom', 'david', 'jj'})
+FELT_ARTISTS = frozenset(SINGERS)
+UNRESOLVED_PREFERENCE = object()
 WOMEN_SINGERS = {
     'jolin': ('蔡依林', 'Jolin', 'Jolin Tsai', 'JOLIN蔡依林'),
     'stefanie': ('孙燕姿', '孫燕姿', 'Stefanie Sun', 'Yanzi Sun', 'Sun Yanzi'),
@@ -380,14 +381,31 @@ def set_equipped_singer(user, singer):
         owned.save(update_fields=['equipped'])
 
 
-def decorate_message(message):
+def equipped_message_bubble(chat, user, *, felt_only=False, lock_felt=False):
+    if chat.submission or user.is_official:
+        return None
+    choices = _bubble_preferences(user).select_related('progress__space_activity__campaign').filter(
+        progress__campaign__enabled=True,
+    ).exclude(equipped='').order_by('-pk')
+    preference = choices.first()
+    if lock_felt and preference and preference.equipped in FELT_ARTISTS:
+        # Serialize sends by this author before assigning a message ID. Retried
+        # and concurrent sends then reuse the same persisted album snapshot.
+        from User.models import User
+        User.objects.select_for_update().only('id').get(pk=user.pk)
+        preference = choices.first()
+    if felt_only and (not preference or preference.equipped not in FELT_ARTISTS):
+        return None
+    return preference
+
+
+def decorate_message(message, preference=UNRESOLVED_PREFERENCE):
     from Message.models import Message, MessageTypeChoice
 
-    if message.chat.submission or message.user.is_official:
+    if message.is_anonymous:
         return
-    preference = _bubble_preferences(message.user).select_related('progress__space_activity__campaign').filter(
-        progress__campaign__enabled=True,
-    ).exclude(equipped='').order_by('-pk').first()
+    if preference is UNRESOLVED_PREFERENCE:
+        preference = equipped_message_bubble(message.chat, message.user)
     if preference is None:
         return
     progress = preference.progress
@@ -396,42 +414,56 @@ def decorate_message(message):
     portrait = run.campaign.config.get('portraits', {}).get(artist)
     if not portrait:
         return
+    is_felt = artist in FELT_ARTISTS
     previous = None
-    if artist not in ARTISTS_WITHOUT_ALBUM_BUBBLES and message.type != MessageTypeChoice.CHRONELLE_INVITE:
+    if is_felt or message.type != MessageTypeChoice.CHRONELLE_INVITE:
         previous = Message.visible_in_chat(message.chat).filter(id__lt=message.id).order_by('-id').only(
-            'id', 'type', 'user_id', 'created_at', 'appearance',
+            'id', 'type', 'user_id', 'created_at', 'appearance', 'is_anonymous',
         ).first()
+    preceding = previous.appearance.get('record_shop', {}) if previous else {}
+    separators = {MessageTypeChoice.SYSTEM, MessageTypeChoice.OFFICIAL_NOTICE, MessageTypeChoice.SUBMISSION_INVITE}
+    if not is_felt:
+        separators.add(MessageTypeChoice.CHRONELLE_INVITE)
     groupable = (
-        previous is not None and previous.user_id == message.user_id
-        and previous.type not in {
-            MessageTypeChoice.SYSTEM, MessageTypeChoice.OFFICIAL_NOTICE,
-            MessageTypeChoice.SUBMISSION_INVITE, MessageTypeChoice.CHRONELLE_INVITE,
-        }
-        and previous.appearance.get('record_shop', {}).get('artist') == artist
-        and previous.appearance.get('chat_bubble_style') == message.appearance.get('chat_bubble_style')
+        previous is not None and previous.user_id == message.user_id and not previous.is_anonymous
+        and previous.type not in separators
+        and preceding.get('artist') == artist
+        and (is_felt or previous.appearance.get('chat_bubble_style') == message.appearance.get('chat_bubble_style'))
         and abs((message.created_at - previous.created_at).total_seconds()) < 300
         and timezone.localdate(message.created_at, ActivityService.BEIJING_TIMEZONE)
         == timezone.localdate(previous.created_at, ActivityService.BEIJING_TIMEZONE)
     )
     decoration = {'artist': artist, 'portrait': portrait}
-    albums = run.campaign.config.get('albums', {}).get(artist, []) if groupable else []
-    active = run.is_active(message.created_at)
-    if albums and not active:
-        owned = set(RecordShopDiscovery.objects.filter(progress=progress).values_list('album_id', flat=True))
-        albums = [album for album in albums if album['id'] in owned]
-    if albums:
-        album, = random.choices(albums, weights=[row['probability'] for row in albums])
-        decoration['album'] = public_album(album)
-        if active:
-            _, first_for_user = RecordShopDiscovery.objects.get_or_create(
-                progress=progress, album_id=album['id'], defaults={'discovered_at': message.created_at},
-            )
-            decoration['first'] = first_for_user
-            if album['tier'] in MEDAL_TIERS:
-                RecordShopAnnouncement.objects.get_or_create(
-                    run=run, album_id=album['id'],
-                    defaults={'user': message.user, 'discovered_at': message.created_at,
-                              'album_snapshot': album_medal_snapshot(artist, album)},
+    albums = run.campaign.config.get('albums', {}).get(artist, [])
+    if is_felt:
+        start_id = preceding.get('series_start_id') if groupable else None
+        decoration['series_start_id'] = start_id or message.id
+        if start_id:
+            if preceding.get('album'):
+                decoration['album'] = preceding['album']
+        else:
+            covers = [album for album in albums if album.get('cover') and album.get('probability', 0) > 0]
+            if covers:
+                album, = random.choices(covers, weights=[row['probability'] for row in covers])
+                decoration['album'] = public_album(album)
+    elif groupable and albums:
+        active = run.is_active(message.created_at)
+        if not active:
+            owned = set(RecordShopDiscovery.objects.filter(progress=progress).values_list('album_id', flat=True))
+            albums = [album for album in albums if album['id'] in owned]
+        if albums:
+            album, = random.choices(albums, weights=[row['probability'] for row in albums])
+            decoration['album'] = public_album(album)
+            if active:
+                _, first_for_user = RecordShopDiscovery.objects.get_or_create(
+                    progress=progress, album_id=album['id'], defaults={'discovered_at': message.created_at},
                 )
+                decoration['first'] = first_for_user
+                if album['tier'] in MEDAL_TIERS:
+                    RecordShopAnnouncement.objects.get_or_create(
+                        run=run, album_id=album['id'],
+                        defaults={'user': message.user, 'discovered_at': message.created_at,
+                                  'album_snapshot': album_medal_snapshot(artist, album)},
+                    )
     message.appearance = {**message.appearance, 'record_shop': decoration}
     message.save(update_fields=['appearance'])

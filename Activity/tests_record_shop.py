@@ -205,25 +205,45 @@ class RecordShopTests(TestCase):
             self.assertEqual(message.appearance['record_shop'], {'artist': 'jolin', 'portrait': portrait})
         self.assertFalse(RecordShopDiscovery.objects.exists())
 
-    def test_bubbles_using_reference_art_do_not_draw_albums_or_medals(self):
+    def test_felt_series_keeps_one_album_without_granting_medals(self):
         portrait = 'https://example.test/portrait.webp'
+        albums = {
+            artist: [
+                dict(id=f'{artist}-{index}', tier='obsidian', name=f'Album {index}', title=f'Song {index}',
+                     cover=f'https://example.test/{artist}-{index}.webp', probability=1)
+                for index in (1, 2)
+            ]
+            for artist in SINGERS
+        }
         self.campaign.config.update(
-            albums={artist: [dict(id=f'{artist}-example', tier='obsidian', probability=1)] for artist in SINGERS},
+            albums=albums,
             portraits={artist: portrait for artist in SINGERS},
         )
         self.campaign.save(update_fields=['config'])
         award(self.run, self.user, 'share', 'jj:testing', 30)
         progress = UserActivityProgress.objects.get(user=self.user, campaign=self.campaign)
         RecordShopPreference.objects.create(progress=progress, singers=list(SINGERS))
-        chat = Chat.objects.create(space=self.space, chat_type=ChatTypeChoice.GROUP, created_by=self.user)
+        Friendship.objects.create(space=self.space, user_low=self.user, user_high=self.other, status=FriendshipStatusChoice.ACCEPTED)
+        chat = Chat.get_or_create_direct(self.user, self.other)
         for artist in SINGERS:
             with self.subTest(artist=artist):
                 set_equipped_singer(self.user, artist)
-                for content in ('第一条', '第二条'):
-                    message = Message.objects.create(chat=chat, user=self.user, type=MessageTypeChoice.TEXT, content=content)
-                    decorate_message(message)
-                    message.refresh_from_db()
-                    self.assertEqual(message.appearance['record_shop'], {'artist': artist, 'portrait': portrait})
+                with patch('Activity.record_shop.random.choices', return_value=[albums[artist][0]]) as draw:
+                    first = Message.objects.create(chat=chat, user=self.user, type=MessageTypeChoice.TEXT, content='第一条')
+                    decorate_message(first)
+                    second = Message.forward_individual(first, chat, self.user)
+                draw.assert_called_once()
+                expected = first.appearance['record_shop']
+                self.assertEqual(expected['series_start_id'], first.id)
+                self.assertEqual(expected['album']['id'], f'{artist}-1')
+                self.assertEqual(second.appearance['record_shop'], expected)
+                Message.objects.create(chat=chat, user=self.other, type=MessageTypeChoice.TEXT, content='插话')
+                with patch('Activity.record_shop.random.choices', return_value=[albums[artist][1]]):
+                    next_series = Message.objects.create(chat=chat, user=self.user, type=MessageTypeChoice.TEXT, content='下一串')
+                    decorate_message(next_series)
+                decoration = next_series.appearance['record_shop']
+                self.assertEqual(decoration['series_start_id'], next_series.id)
+                self.assertEqual(decoration['album']['id'], f'{artist}-2')
         self.assertFalse(RecordShopDiscovery.objects.exists())
         self.assertFalse(RecordShopAnnouncement.objects.exists())
 
