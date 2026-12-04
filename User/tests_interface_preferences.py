@@ -85,6 +85,15 @@ class InterfacePreferencesTests(TestCase):
         self.assertEqual(self.client.get(self.url, **self.headers_for(self.other_member)).json()['body']['values'], {})
         self.assertEqual(self.save({'liquid_glass_material': 'ink'}).json()['body']['values']['liquid_glass_material'], 'ink')
 
+    def test_christmas_material_saves_without_changing_the_theme(self):
+        theme = {'theme': 'liquid-glass', 'period': 'default'}
+        self.save({'personal_theme': theme, 'appearance': 'dark', 'christmas_background_override': False})
+        self.assertEqual(self.save({'liquid_glass_material': 'christmas'}).status_code, 200)
+        self.assertEqual(self.client.get(self.url, **self.headers).json()['body']['values'], {
+            'personal_theme': theme, 'appearance': 'dark', 'liquid_glass_material': 'christmas',
+            'christmas_background_override': False,
+        })
+
     def test_retired_weave_preferences_switch_to_terrazzo(self):
         self.member.interface_preferences = {'liquid_glass_material': 'weave', 'appearance': 'dark', 'revision': 3}
         self.member.save(update_fields=['interface_preferences'])

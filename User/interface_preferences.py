@@ -17,7 +17,7 @@ CHOICES = {
     'offline_display': ('exact', 'approximate'),
     'presence_mode': ('online', 'invisible', 'busy', 'auto'),
     'appearance': ('system', 'light', 'dark'),
-    'liquid_glass_material': ('terrazzo', 'paper', 'ink'),
+    'liquid_glass_material': ('terrazzo', 'paper', 'ink', 'christmas'),
     'mobile_voice_input': ('hold', 'tap'),
     'weather_background_source': ('self', 'peer'),
     'square_entry': ('friends', 'explore'),
