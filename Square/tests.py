@@ -178,8 +178,10 @@ class StatementApiTests(TestCase):
         self.assertTrue(response.json()['body']['supported'])
         self.assertEqual(LinkPreview.objects.count(), 1)
 
+    @patch.dict('os.environ', {'JUSTONEAPI_TOKEN': 'test-only'})
+    @patch('Message.social_cover.cache_cover', return_value='')
     @patch.object(LinkPreview, 'fetch_preview_data')
-    def test_expired_douyin_preview_refreshes_in_place_before_playback(self, fetch_preview_data):
+    def test_expired_douyin_preview_refreshes_in_place_only_after_confirmation(self, fetch_preview_data, _cover):
         video_id = '7688192164567824886'
         preview = LinkPreview.objects.create(
             url=f'https://www.douyin.com/video/{video_id}',
@@ -218,7 +220,20 @@ class StatementApiTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 200, response.content)
-        self.assertTrue(response.json()['body']['refreshed'])
+        self.assertFalse(response.json()['body']['refreshed'])
+        self.assertEqual(response.json()['body']['provider_data']['video_url'], 'https://v3-dy-o.zjcdn.com/expired.mp4')
+        fetch_preview_data.assert_not_called()
+
+        self.author.is_permanent_vip = True
+        self.author.save(update_fields=['is_permanent_vip'])
+        response = self.client.post(
+            '/messages/external-media-preview/refresh',
+            data=json.dumps({'preview_id': preview.id, 'force': True, 'confirmed': True}),
+            content_type='application/json',
+            **self.authorization(self.author),
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertTrue(response.json()['body']['refreshed'], response.content)
         self.assertEqual(response.json()['body']['preview_id'], preview.id)
         self.assertEqual(
             response.json()['body']['provider_data']['video_url'],

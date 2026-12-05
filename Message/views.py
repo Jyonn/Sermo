@@ -563,7 +563,7 @@ class MessageLinkPreviewView(View):
     @analyse.query(MessageParams.message_id)
     def get(self, request: Request):
         message: Message = request.query.message
-        if not message.is_visible_to(request.user):
+        if not message.chat.has_active_member(request.user) or not message.is_visible_to(request.user):
             raise MessageErrors.NOT_A_MEMBER
         if message.type != MessageTypeChoice.TEXT:
             return dict(status='none')

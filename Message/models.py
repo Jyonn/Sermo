@@ -185,6 +185,8 @@ class LinkPreview(models.Model):
     MAX_REDIRECTS = 3
     READY_TTL = datetime.timedelta(days=7)
     FAILED_TTL = datetime.timedelta(hours=1)
+    SOCIAL_PARSE_TTL = datetime.timedelta(minutes=3)
+    SOCIAL_PARSE_MARKER = 'social_parsing'
     _FETCHING_IDS = set()
     _FETCHING_LOCK = threading.Lock()
 
@@ -552,9 +554,15 @@ class LinkPreview(models.Model):
                 defaults={'url': url, 'status': LinkPreviewStatusChoice.PENDING},
             )
         if JustOneProvider.supports(url):
-            if initial and requester and preview.fetched_at is None:
-                preview._social_queued = True
-                transaction.on_commit(lambda: cls.fetch_async(preview.id, requester_id=requester.id, initial=True))
+            if initial and requester and preview.fetched_at is None and preview.status != LinkPreviewStatusChoice.READY:
+                from Message.social_quota import configured, eligibility
+                if configured() and not eligibility(requester):
+                    claim = preview.claim_social_parse(initial=True)
+                    if claim:
+                        transaction.on_commit(
+                            lambda: cls.fetch_async(preview.id, requester_id=requester.id, initial=True, social_claim=claim),
+                            robust=True,
+                        )
             return preview
         if (
             XiaohongshuProvider.supports(url)
@@ -597,10 +605,24 @@ class LinkPreview(models.Model):
             )
         return preview
 
+    def claim_social_parse(self, *, initial=False):
+        now = timezone.now()
+        claim = f'{self.SOCIAL_PARSE_MARKER}:{uuid.uuid4().hex}'
+        candidates = type(self).objects.filter(pk=self.pk).exclude(
+            error__startswith=self.SOCIAL_PARSE_MARKER, updated_at__gt=now - self.SOCIAL_PARSE_TTL,
+        )
+        if initial:
+            candidates = candidates.filter(fetched_at__isnull=True).exclude(status=LinkPreviewStatusChoice.READY)
+        if not candidates.update(error=claim, updated_at=now):
+            self.refresh_from_db()
+            return None
+        self.error, self.updated_at = claim, now
+        return claim
+
     @classmethod
-    def fetch_async(cls, preview_id: int, force=False, requester_id=None, initial=False):
+    def fetch_async(cls, preview_id: int, force=False, requester_id=None, initial=False, social_claim=None):
         with cls._FETCHING_LOCK:
-            if preview_id in cls._FETCHING_IDS:
+            if preview_id in cls._FETCHING_IDS and not social_claim:
                 return
             cls._FETCHING_IDS.add(preview_id)
         try:
@@ -609,14 +631,16 @@ class LinkPreview(models.Model):
                 with cls._FETCHING_LOCK:
                     cls._FETCHING_IDS.discard(preview_id)
                 return
-            submit_preview(url, cls.fetch_and_update, preview_id, force, requester_id, initial)
+            submit_preview(url, cls.fetch_and_update, preview_id, force, requester_id, initial, social_claim)
         except Exception:
             with cls._FETCHING_LOCK:
                 cls._FETCHING_IDS.discard(preview_id)
+            if social_claim:
+                cls.objects.filter(pk=preview_id, error=social_claim).update(error='', updated_at=timezone.now())
             raise
 
     @classmethod
-    def refresh_now(cls, preview_id: int, force=False, requester_id=None, confirmed=False, initial=False):
+    def refresh_now(cls, preview_id: int, force=False, requester_id=None, confirmed=False, initial=False, social_claim=None):
         preview = cls.objects.get(id=preview_id)
         if (
             preview.status != LinkPreviewStatusChoice.PENDING
@@ -624,31 +648,39 @@ class LinkPreview(models.Model):
             and not cls._is_expired(preview)
         ):
             return preview, False
-        if JustOneProvider.supports(preview.url):
+        social = JustOneProvider.supports(preview.url)
+        if social:
             if initial and preview.fetched_at is not None:
                 return preview, False
             if not initial and not (force and confirmed):
                 preview._social_error = 'confirmation_required' if force else ''
                 return preview, False
+            if not social_claim:
+                social_claim = preview.claim_social_parse(initial=initial)
+                if not social_claim:
+                    return preview, False
         previous_fetched_at = preview.fetched_at
         with platform_slot(preview.url):
             preview.refresh_from_db()
-            if preview.status != LinkPreviewStatusChoice.PENDING and preview.fetched_at != previous_fetched_at:
-                return preview, False
-            if preview.status != LinkPreviewStatusChoice.PENDING and not force and not cls._is_expired(preview):
-                return preview, False
-            if JustOneProvider.supports(preview.url):
+            current = cls.objects.filter(pk=preview_id)
+            if social:
+                current = current.filter(error=social_claim)
+                if not current.update(updated_at=timezone.now()):
+                    return preview, False
                 from Message.social_quota import configured, consume
                 error = ('provider_unavailable' if not configured() else
                          consume(requester_id) if requester_id else 'vip_required')
                 if error:
+                    current.update(error='', updated_at=timezone.now())
+                    preview.refresh_from_db()
                     preview._social_error = error
-                    preview._social_pending = True
                     return preview, False
-                cls.objects.filter(id=preview_id).update(error='social_parsing', updated_at=timezone.now())
+            elif preview.status != LinkPreviewStatusChoice.PENDING:
+                if preview.fetched_at != previous_fetched_at or not force and not cls._is_expired(preview):
+                    return preview, False
             try:
                 data = cls.fetch_preview_data(preview.url)
-                if JustOneProvider.supports(preview.url):
+                if social:
                     from Message.social_cover import cache_cover
                     for field in ('title', 'description', 'image_url'):
                         data[field] = data.get(field) or getattr(preview, field)
@@ -659,14 +691,14 @@ class LinkPreview(models.Model):
                         data['provider_data']['cover_key'] = key
             except Exception as err:
                 updates = {'error': str(err)[:255], 'updated_at': timezone.now()}
-                if JustOneProvider.supports(preview.url):
+                if social:
                     updates.update(fetched_at=timezone.now())
                 if preview.status != LinkPreviewStatusChoice.READY:
                     updates.update(status=LinkPreviewStatusChoice.FAILED, fetched_at=timezone.now())
-                cls.objects.filter(id=preview_id).update(**updates)
+                current.update(**updates)
                 preview.refresh_from_db()
                 return preview, False
-            cls.objects.filter(id=preview_id).update(
+            updated = current.update(
                 url=data['url'],
                 title=data['title'],
                 description=data['description'],
@@ -680,19 +712,19 @@ class LinkPreview(models.Model):
                 updated_at=timezone.now(),
             )
             preview.refresh_from_db()
-            if preview.record_shop_shares.filter(resolved=False).exists():
+            if updated and preview.record_shop_shares.filter(resolved=False).exists():
                 from Activity.record_shop import resolve_shares
                 resolve_shares(preview.pk)
-            return preview, True
+            return preview, bool(updated)
 
     @classmethod
-    def fetch_and_update(cls, preview_id: int, force=False, requester_id=None, initial=False):
+    def fetch_and_update(cls, preview_id: int, force=False, requester_id=None, initial=False, social_claim=None):
         close_old_connections()
         try:
             preview = cls.objects.get(id=preview_id)
             if preview.status == LinkPreviewStatusChoice.READY and not force:
                 return
-            cls.refresh_now(preview_id, force=force, requester_id=requester_id, initial=initial)
+            cls.refresh_now(preview_id, force=force, requester_id=requester_id, initial=initial, social_claim=social_claim)
         finally:
             with cls._FETCHING_LOCK:
                 cls._FETCHING_IDS.discard(preview_id)
@@ -719,9 +751,11 @@ class LinkPreview(models.Model):
         # These live cards store only a reference, including for legacy cached web previews.
         if JustOneProvider.supports(self.url):
             missing_media = str((self.provider_data or {}).get('provider', '')).endswith('_video') and not (self.provider_data or {}).get('video_url')
-            payload['parse_error'] = getattr(self, '_social_error', '') or ('unavailable' if missing_media or self.status == LinkPreviewStatusChoice.FAILED or (self.error and self.error != 'social_parsing') else '')
+            has_claim = self.error.startswith(self.SOCIAL_PARSE_MARKER)
+            in_progress = bool(has_claim and self.updated_at and self.updated_at > timezone.now() - self.SOCIAL_PARSE_TTL)
+            payload['parsing'] = in_progress
+            payload['parse_error'] = '' if in_progress else getattr(self, '_social_error', '') or ('unavailable' if missing_media or self.status == LinkPreviewStatusChoice.FAILED or self.error else '')
             payload['requires_parse'] = missing_media or self.status != LinkPreviewStatusChoice.READY or bool(self.error)
-            in_progress = getattr(self, '_social_queued', False) or (self.error == 'social_parsing' and self.updated_at and self.updated_at > timezone.now() - datetime.timedelta(minutes=3))
             if self.status == LinkPreviewStatusChoice.PENDING and not in_progress:
                 payload['status'] = 'failed'  # A read must not start paid work.
             key = (self.provider_data or {}).get('cover_key')
@@ -1173,6 +1207,8 @@ class Message(models.Model):
                 media_resource=source.media_resource.clone_for(user) if source.media_resource_id else None,
             )
             decorate_message(message, preference, forwarded_source=source)
+            if message.type == MessageTypeChoice.TEXT:
+                LinkPreview.queue_for_text(message.content, requester=user, initial=True)
         message._was_created = True
         message._award_interaction_growth()
         MessageEvent.record_created(message)

@@ -1,4 +1,4 @@
-"""Weekly quota belongs to the viewer making an upstream request, never a sender."""
+"""Charge the sender for automatic parsing and the viewer for confirmed refreshes."""
 import datetime
 import os
 from zoneinfo import ZoneInfo
