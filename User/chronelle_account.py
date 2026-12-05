@@ -305,6 +305,10 @@ def return_context(body):
     entry = body.get('entry')
     if entry in ('menu', 'profile'):
         return {'entry': entry}
+    if entry == 'chat':
+        chat, invitation = body.get('chat'), body.get('invitation')
+        if type(chat) is int and 0 < chat < 2**63 and (invitation is None or type(invitation) is int and 0 < invitation < 2**63):
+            return {'entry': entry, 'chat': chat, 'invitation': invitation}
     project = body.get('project')
     if entry == 'research' and type(project) is int and 0 < project < 2**63:
         return {'entry': entry, 'project': project, 'onboarding': body.get('onboarding') is True}
@@ -320,6 +324,15 @@ def binding_destination(user, context):
     prefix = '/' + quote(user.space.slug, safe='')
     if context['entry'] == 'profile':
         return prefix + '/app/menu', {'panel': 'my-profile-card'}, 'profile'
+    if context['entry'] == 'chat':
+        from User.chronelle_open_invitation import invitation_chat, open_invitation
+        try:
+            chat = invitation_chat(user, context['chat'])
+            invitation = context['invitation']
+            if not invitation or open_invitation(user, invitation)[0].chat_id == chat.pk:
+                return prefix + f'/app/chats/{chat.pk}', {'chronelle_invite': invitation or 'new'}, 'chat'
+        except BindingFailure:
+            pass
     if context['entry'] == 'activity':
         page = context['page']
         if page == 'square' and (not user.space.group_square_enabled or user.space.verification_tier == 'email'):

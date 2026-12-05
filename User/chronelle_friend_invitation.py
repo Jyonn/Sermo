@@ -268,6 +268,9 @@ class ChronelleInvitationReceiptView(PrivateInvitationView):
             actor = User.objects.filter(pk=context['actor_id'], is_deleted=False).first()
             if actor is None:
                 raise BindingFailure('invitation_unavailable', 404)
+            if claims['action'] in ('open_invite', 'open_join'):
+                from User.chronelle_open_invitation import receive_open_invitation_result
+                return receive_open_invitation_result(actor, claims['action'], context, result)
             if claims['action'] == 'invite':
                 with transaction.atomic():
                     friend_id = context['friend_id']

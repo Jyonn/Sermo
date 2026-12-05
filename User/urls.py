@@ -11,6 +11,7 @@ from User.chronelle_account import ChronelleCallbackView, FullChronelleView
 from User.chronelle_permissions import ChronelleFriendExceptionsView, ChronelleFriendPermissionsView, ChronellePermissionsView
 from User.chronelle_profile import ChronelleProfileView
 from User.chronelle_friend_invitation import ChronelleChatInvitationView, ChronelleFriendInvitationView, ChronelleInvitationReceiptView
+from User.chronelle_open_invitation import ChronelleOpenInvitationSignupView, ChronelleOpenInvitationView
 from User.pocklo import PockloCallbackView, PockloConnectionView, PockloFilesView, PockloShareView, PockloShareDownloadView, PockloShareThumbnailView, PockloSongView, PockloSongPlaybackView
 from User.stillfolio import StillfolioCallbackView, StillfolioConnectionView, StillfolioAlbumsView, StillfolioShareView
 from User.drop import DropCallbackView, DropConnectionView, DropEntriesView, DropShareView, DropPreviewView, DropDiaryView, DropAudioView
@@ -110,6 +111,8 @@ urlpatterns = [
     path('<int:user_id>/chronelle/invitations', ChronelleFriendInvitationView.as_view()),
     path('chronelle/invitations/<int:message_id>', ChronelleChatInvitationView.as_view()),
     path('chronelle/invitations/receipt', ChronelleInvitationReceiptView.as_view()),
+    path('chronelle/open-invitations/chats/<int:chat_id>', ChronelleOpenInvitationView.as_view()),
+    path('chronelle/open-invitations/<int:message_id>', ChronelleOpenInvitationSignupView.as_view()),
     path('me/chronelle/permissions', ChronellePermissionsView.as_view()),
     path('me/chronelle/permissions/friends', ChronelleFriendExceptionsView.as_view()),
     path('me/chronelle/permissions/friends/<int:friend_id>', ChronelleFriendPermissionsView.as_view()),

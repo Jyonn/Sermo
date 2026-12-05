@@ -22,7 +22,7 @@ def meeting_json(row):
         **{key:value for key,value in row.payload.items() if not key.startswith('_')})
 
 
-def validate(body,user_id):
+def validate_meeting_details(body):
     command=uuid.UUID(body['command_id'])
     if command.version!=4:raise ValueError()
     start,end=parse_datetime(body['start']),parse_datetime(body['end'])
@@ -30,13 +30,11 @@ def validate(body,user_id):
     ZoneInfo(body['timezone'])
     if type(body.get('all_day')) is not bool:raise ValueError()
     if body['all_day'] and any(value.astimezone(ZoneInfo(body['timezone'])).time().isoformat()!='00:00:00' for value in (start,end)):raise ValueError()
-    members=body['members']
-    if not isinstance(members,list) or not 2<=len(members)<=20 or any(type(i) is not int for i in members) or len(set(members))!=len(members) or user_id not in members:raise ValueError()
     payload={key:body.get(key,'').strip() for key in ('title','description','location')}
     if not payload['title'] or len(payload['title'])>160 or len(payload['description'])>20000 or len(payload['location'])>1000:raise ValueError()
     group=body.get('group_id')
     if type(group) is not int:raise ValueError()
-    payload.update(start=start.isoformat(),end=end.isoformat(),timezone=body['timezone'],all_day=body['all_day'],members=sorted(members),group_id=group)
+    payload.update(start=start.isoformat(),end=end.isoformat(),timezone=body['timezone'],all_day=body['all_day'],group_id=group)
     if 'category_id' in body:
         if type(body['category_id']) is not int or body['category_id'] < 1:
             raise ValueError()
@@ -47,6 +45,13 @@ def validate(body,user_id):
             raise ValueError()
         payload['recurrence'] = recurrence
     return command,payload
+
+
+def validate(body,user_id):
+    command,payload=validate_meeting_details(body)
+    members=body['members']
+    if not isinstance(members,list) or not 2<=len(members)<=20 or any(type(i) is not int for i in members) or len(set(members))!=len(members) or user_id not in members:raise ValueError()
+    return command,{**payload,'members':sorted(members)}
 
 
 class ResearchMeetingView(View):

@@ -1731,7 +1731,7 @@ class Message(models.Model):
         if self.type == MessageTypeChoice.CHRONELLE_INVITE:
             content = self._parse_payload(self.content)
             return {'kind': 'chronelle_invite', 'calendar_invitation': {
-                key: content[key] for key in ('title', 'start', 'end', 'timezone', 'status', 'all_day', 'response_to')
+                key: content[key] for key in ('title', 'start', 'end', 'timezone', 'status', 'all_day', 'response_to', 'open_signup')
                 if content.get(key) is not None
             }}
         if self.type == MessageTypeChoice.VOICE_CALL:
@@ -1966,19 +1966,23 @@ class Message(models.Model):
         viewer = self._viewer_from_request(request)
         is_mine = bool(viewer and viewer.pk == self.user_id)
         content = self.system_message_text(viewer) if self.type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.OFFICIAL_NOTICE) else self.preview_text()
+        message_payload = self._payload_for_type(request=request)
+        min_client_version = self.MIN_CLIENT_VERSION_BY_TYPE.get(self.type)
+        if self.type == MessageTypeChoice.CHRONELLE_INVITE and message_payload['calendar_invitation'].get('open_signup'):
+            min_client_version = '2026.12.05.14'
         payload = dict(
             message_id=self.id,
             client_message_id=self.client_message_id if not self.is_anonymous or is_mine else None,
             user=self._dictify_user(),
             type=self.type,
             content=content,
-            payload=self._payload_for_type(request=request),
+            payload=message_payload,
             reply_to=self._reply_to_payload(request=request),
             mentions=[mention.user.tiny_json() for mention in self.chat_mentions.all()],
             created_at=self.created_at.timestamp(),
             submission_round=self.submission_round,
             submission_visible=bool(self.submission_visible_at or self.submission_round is None),
-            min_client_version=self.MIN_CLIENT_VERSION_BY_TYPE.get(self.type),
+            min_client_version=min_client_version,
         )
         if self.is_anonymous:
             payload['is_mine'] = is_mine
