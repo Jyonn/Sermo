@@ -247,7 +247,9 @@ def finish_listen(key, user, data):
     return {'points': award(run, user, 'listen', song, points)}
 
 
-def progress_payload(progress, active):
+def progress_payload(progress, active, *, catalog_only=False):
+    if catalog_only:
+        return dict(points=progress.earned_points, thresholds=THRESHOLDS)
     from Activity.reruns import reward_growth
     preference = RecordShopPreference.objects.filter(progress=progress).first()
     singers = preference.singers if preference else []

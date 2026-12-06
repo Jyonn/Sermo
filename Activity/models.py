@@ -971,12 +971,21 @@ class ActivityService:
 
     @classmethod
     def payload(cls, campaign, user, space_activity=None):
+        from Activity.experience import activity_experience
         from Activity.reruns import edition_fields, reward_growth
         payload = cls._payload(campaign, user, space_activity)
+        if page := activity_experience(campaign.config):
+            payload['experience'] = page
         return {**payload, **edition_fields(campaign), 'rerun_growth': reward_growth(campaign, user)}
 
     @classmethod
-    def _payload(cls, campaign, user, space_activity=None):
+    def catalog_payload(cls, campaign, user, space_activity):
+        from Activity.experience import activity_catalog_item
+        from Activity.reruns import edition_fields
+        return activity_catalog_item({**cls._payload(campaign, user, space_activity, catalog=True), **edition_fields(campaign)})
+
+    @classmethod
+    def _payload(cls, campaign, user, space_activity=None, *, catalog=False):
         from Activity.reruns import claimed_rewards
         if space_activity is None:
             space_activity = SpaceActivity.objects.get(campaign=campaign, space=user.space)
@@ -985,7 +994,7 @@ class ActivityService:
             return ExplorerService.payload(campaign, user, space_activity)
         if campaign.config.get('mode') == 'bgm_collection':
             from Activity.bgm import BgmService
-            return BgmService.payload(campaign, user, space_activity)
+            return BgmService.payload(campaign, user, space_activity, catalog_only=catalog)
         if campaign.config.get('mode') == 'number_duel':
             from Activity.number_duel import NumberDuelService
             return NumberDuelService.activity_payload(campaign, user, space_activity)
@@ -1099,5 +1108,5 @@ class ActivityService:
             )
         if campaign.config.get('mode') == 'record_shop':
             from Activity.record_shop import progress_payload
-            payload['record_shop'] = progress_payload(progress, payload['active'])
+            payload['record_shop'] = progress_payload(progress, payload['active'], catalog_only=catalog)
         return payload

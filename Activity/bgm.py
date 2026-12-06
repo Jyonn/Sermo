@@ -163,7 +163,7 @@ class BgmService:
         return cls.payload(campaign, user, run)
 
     @classmethod
-    def payload(cls, campaign, user, run):
+    def payload(cls, campaign, user, run, *, catalog_only=False):
         from Activity.reruns import edition_fields
         _, progress = ActivityService._progress(campaign, user, run)
         participation = BgmParticipation.objects.filter(progress=progress).first()
@@ -173,6 +173,9 @@ class BgmService:
         tracks = []
         for item in catalog:
             owned = bool(participation and days >= item['days'] and points >= item['points'])
+            if catalog_only:
+                tracks.append({'owned': owned})
+                continue
             asset = item['asset']
             tracks.append({key: value for key, value in item.items() if key != 'asset'} | dict(
                 owned=owned, duration=asset.duration_seconds,

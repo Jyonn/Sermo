@@ -57,13 +57,18 @@ class ActiveActivityView(View):
     @auth.require_user
     def get(self, request: Request):
         from Activity.participation import activity_participation
+        from utils.middleware import APIPacker
         runs = ActivityService.active_campaigns_for_space(request.user.space)
+        catalog_only = request.GET.get('view') == 'catalog'
+        serialize = ActivityService.catalog_payload if catalog_only else ActivityService.payload
         payloads = [
-            ActivityService.payload(space_activity.campaign, request.user, space_activity)
+            serialize(space_activity.campaign, request.user, space_activity)
             for space_activity in runs
         ]
         participants = activity_participation(runs, request.user.space_id)
-        return [{**payload, 'participation': participants[run.pk]} for payload, run in zip(payloads, runs)]
+        response = APIPacker.pack([{**payload, 'participation': participants[run.pk]} for payload, run in zip(payloads, runs)])
+        response['Cache-Control'] = 'private, no-store'
+        return response
 
 
 class NumberDuelView(View):
@@ -181,7 +186,10 @@ class ActivityDetailView(View):
         from Activity.participation import activity_participation
         payload = ActivityService.payload(campaign, request.user, space_activity)
         payload['participation'] = activity_participation([space_activity], request.user.space_id)[space_activity.pk]
-        return payload
+        from utils.middleware import APIPacker
+        response = APIPacker.pack(payload)
+        response['Cache-Control'] = 'private, no-store'
+        return response
 
 
 class ExplorerRewardClaimView(View):

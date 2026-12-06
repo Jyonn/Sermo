@@ -53,6 +53,8 @@ class ActivityMessageReferenceTests(TestCase):
         self.assertEqual(payload['kind'], 'activity')
         self.assertEqual(payload['activity_key'], self.campaign.key)
         self.assertEqual(payload['activity']['title'], '八仙聚力')
+        self.assertNotIn('experience', payload['activity'])
+        self.assertNotIn('claimable_points', payload['activity'])
         self.assertEqual(message.preview_text(), '[活动]')
 
     def test_unknown_activity_is_rejected(self):

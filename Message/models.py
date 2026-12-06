@@ -1849,7 +1849,8 @@ class Message(models.Model):
                 response['statement'] = Statement.detail(viewer, reference.get('statement_id'), request=request)
             return response
         if self.type == MessageTypeChoice.ACTIVITY:
-            from Activity.models import ActivityCampaign, ActivityService, SpaceActivity
+            from Activity.experience import activity_card
+            from Activity.models import ActivityCampaign, SpaceActivity
 
             reference = self._parse_payload(self.content)
             viewer = self._viewer_from_request(request)
@@ -1876,7 +1877,7 @@ class Message(models.Model):
                 activity_key=reference.get('activity_key') or '',
                 url=reference.get('url') or '',
                 title=reference.get('title') or '',
-                activity=ActivityService.payload(campaign, viewer, activity_run) if activity_run else None,
+                activity=activity_card(campaign, activity_run) if activity_run else None,
             )
         if self.type == MessageTypeChoice.STICKER:
             from Sticker.models import StickerAsset
