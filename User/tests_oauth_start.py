@@ -73,6 +73,15 @@ class OAuthStartTests(TestCase):
         response = self.client.get('/oauth/start', self.parameters(mode='auto'))
         self.assert_consent_target(response['Location'], 'friendenPrimary', self.parameters())
 
+    def test_mirror_hint_is_routing_only_and_yields_to_a_remembered_site(self):
+        params = self.parameters()
+        routed = {**params, 'mode': 'auto', 'site_hint': 'friendenMirror'}
+        self.assert_consent_target(self.client.get('/oauth/start', routed)['Location'], 'friendenMirror', params)
+        self.client.cookies[SITE_COOKIE] = 'primary'
+        self.assert_consent_target(self.client.get('/oauth/start', routed)['Location'], 'primary', params)
+        bad = self.client.get('/oauth/start', {**routed, 'site_hint': 'https://unregistered.example/'})
+        self.assertEqual(bad.status_code, 400)
+
     def test_invalid_inputs_stay_on_the_api_host_and_never_echo_the_callback(self):
         for overrides in (
             {'redirect_uri': 'https://unregistered.example/callback'},

@@ -41,10 +41,12 @@ COPY = {
 }
 
 
-def recommended_site(request, callback):
+def recommended_site(request, callback, site_hint=None):
     remembered = request.COOKIES.get(SITE_COOKIE)
     if remembered in SITE_ORIGINS:
         return remembered
+    if site_hint in SITE_ORIGINS:
+        return site_hint
 
     for url in (request.headers.get('Referer', ''), callback):
         try:
@@ -88,9 +90,11 @@ def oauth_start(request):
     query = request.GET.copy()
     mode_values = query.pop('mode', ['choose'])
     site_values = query.pop('site', [])
+    site_hints = query.pop('site_hint', [])
     try:
         if (len(mode_values) != 1 or mode_values[0] not in ('choose', 'auto')
-                or site_values and (len(site_values) != 1 or site_values[0] not in SITE_ORIGINS or mode_values[0] == 'auto')):
+                or site_values and (len(site_values) != 1 or site_values[0] not in SITE_ORIGINS or mode_values[0] == 'auto')
+                or site_hints and (len(site_hints) != 1 or site_hints[0] not in SITE_ORIGINS)):
             raise OAuthError('invalid_request', 'Invalid site selection')
         params, _, flow, app = authorization_details(query)
         forwarded = {'request_id': query['request_id']} if flow else params.copy()
@@ -103,7 +107,7 @@ def oauth_start(request):
     except OAuthError:
         return page(status=400, error=copy['invalid'])
 
-    recommended = recommended_site(request, params['redirect_uri'])
+    recommended = recommended_site(request, params['redirect_uri'], next(iter(site_hints), None))
     if site_values or mode_values[0] == 'auto':
         selected = site_values[0] if site_values else recommended
         response = HttpResponseRedirect(consent_url(selected, forwarded))
