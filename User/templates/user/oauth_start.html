@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="{{ language }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>{{ copy.heading }} · Frienden 友间</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --canvas: #ebece6;
+      --panel: #fcfbf7;
+      --ink: #20342d;
+      --secondary: #52655d;
+      --line: #dce2d9;
+      --hover: #eef2ec;
+      --accent: #215342;
+      --primary-text: #fff;
+      --on-accent: #e1eee6;
+      --recommend: #28614c;
+      font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: var(--ink);
+      background: var(--canvas);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --canvas: #172420;
+        --panel: #202f2a;
+        --ink: #f1f5ee;
+        --secondary: #b6c6bd;
+        --line: #3b4f46;
+        --hover: #2b3f36;
+        --accent: #bedaca;
+        --primary-text: #152f24;
+        --on-accent: #385745;
+        --recommend: #aecebc;
+      }
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      display: grid;
+      min-height: 100vh;
+      min-height: 100svh;
+      place-items: center;
+      margin: 0;
+      padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom));
+    }
+    main {
+      width: min(100%, 480px);
+      padding: clamp(20px, 5vw, 36px);
+      border: 1px solid var(--line);
+      border-radius: 26px;
+      background: var(--panel);
+      box-shadow: 0 18px 54px rgb(13 34 24 / .10);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 0 0 24px;
+      color: var(--accent);
+      font-size: .9rem;
+      font-weight: 750;
+    }
+    .brand::before {
+      content: "";
+      width: 14px;
+      height: 14px;
+      border: 3px solid currentColor;
+      border-inline-start-color: #c87864;
+      border-block-start-color: #b98035;
+      border-radius: 50%;
+    }
+    h1 { margin: 0; font-size: clamp(1.65rem, 5.3vw, 2.15rem); line-height: 1.2; letter-spacing: -.03em; }
+    p { margin: 10px 0 0; color: var(--secondary); font-size: .875rem; line-height: 1.5; }
+    .app-name { margin-top: 6px; font-size: 1rem; font-weight: 650; overflow-wrap: anywhere; color: var(--ink); }
+    .requesting-app { margin-top: 14px; font-size: .75rem; }
+    nav { margin-top: 24px; }
+    .automatic, .site {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      color: var(--ink);
+      text-decoration: none;
+    }
+    .automatic {
+      padding: 12px 15px;
+      border-radius: 14px;
+      background: var(--accent);
+      color: var(--primary-text);
+    }
+    .automatic:hover { filter: brightness(.94); }
+    .automatic .host { color: var(--on-accent); }
+    .arrow {
+      width: 8px;
+      height: 8px;
+      flex: none;
+      margin-inline-end: 3px;
+      border: solid currentColor;
+      border-width: 1.5px 1.5px 0 0;
+      transform: rotate(45deg);
+    }
+    h2 { margin: 21px 0 8px; font-size: .8rem; color: var(--secondary); }
+    ul {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      border: 1px solid var(--line);
+      border-radius: 15px;
+    }
+    li + li { border-block-start: 1px solid var(--line); }
+    .site { padding: 10px 14px; }
+    li:first-child .site { border-radius: 14px 14px 0 0; }
+    li:last-child .site { border-radius: 0 0 14px 14px; }
+    .site:hover { background: var(--hover); }
+    .site-name { display: block; font-size: .875rem; font-weight: 650; }
+    .host { display: block; margin-top: 3px; color: var(--secondary); font-size: .75rem; overflow-wrap: anywhere; }
+    .site-control { display: flex; flex: none; align-items: center; gap: 11px; }
+    .recommended { color: var(--recommend); font-size: .7rem; font-weight: 650; }
+    a:focus-visible { position: relative; outline: 2px solid var(--accent); outline-offset: 3px; }
+  </style>
+</head>
+<body>
+  <main aria-labelledby="heading">
+    <div class="brand">Frienden 友间</div>
+    <h1 id="heading">{{ copy.heading }}</h1>
+    {% if error %}
+      <p>{{ error }}</p>
+    {% else %}
+      <p class="requesting-app">{{ copy.application }}</p>
+      <p class="app-name">{{ application }}</p>
+      <p>{{ copy.hint }}</p>
+      <nav aria-labelledby="site-selection">
+        <a class="automatic" href="{{ automatic }}">
+          <span><strong>{{ copy.automatic }}</strong><span class="host">{{ preferred_host }}</span></span>
+          <span aria-hidden="true" class="arrow"></span>
+        </a>
+        <h2 id="site-selection">{{ copy.manual }}</h2>
+        <ul>
+          {% for site in sites %}
+          <li>
+            <a class="site" href="{{ site.href }}">
+              <span><span class="site-name">{{ site.name }}</span><span class="host">{{ site.host }}</span></span>
+              <span class="site-control">
+                {% if site.recommended %}<span class="recommended">{{ copy.recommended }}</span>{% endif %}
+                <span aria-hidden="true" class="arrow"></span>
+              </span>
+            </a>
+          </li>
+          {% endfor %}
+        </ul>
+      </nav>
+    {% endif %}
+  </main>
+</body>
+</html>

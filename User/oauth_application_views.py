@@ -5,30 +5,35 @@ from django.views import View
 from User.models import OAuthApplication
 from User.oauth import OAuthError, validate_authorization, require_delegation_context
 from User.oauth_registry import RegistryError, approved, mutate, serialize
+from User.oauth_requests import PARAMETERS, resolve
 from User.oauth_scopes import catalog, permission_groups
 from User.oauth_views import _payload, _error
 from utils import auth
 
 
+def authorization_details(query):
+    flow = None
+    if 'request_id' in query:
+        if set(query) != {'request_id'} or len(query.getlist('request_id')) != 1:
+            raise OAuthError('invalid_request', 'Request parameters are immutable')
+        flow = resolve(query['request_id'])
+        params = flow.parameters
+    else:
+        if any(len(query.getlist(key)) != 1 for key in PARAMETERS):
+            raise OAuthError('invalid_request', 'Provide each authorization parameter exactly once')
+        params = {key: query[key] for key in PARAMETERS}
+    scopes = validate_authorization(**params)
+    require_delegation_context(scopes, flow, metadata=True)
+    revision = approved(params['client_id'], params['redirect_uri'])
+    if not revision:
+        raise OAuthError('invalid_request', 'Application is no longer available')
+    return params, scopes, flow, revision
+
+
 class OAuthMetadataView(View):
     def get(self, request):
         try:
-            flow = None
-            params = request.GET
-            if 'request_id' in params:
-                from User.oauth_requests import resolve
-                if set(params) != {'request_id'} or len(params.getlist('request_id')) != 1:
-                    raise OAuthError('invalid_request', 'Request parameters are immutable')
-                flow = resolve(params['request_id'])
-                params = flow.parameters
-            elif any(len(request.GET.getlist(key)) != 1 for key in ('client_id', 'redirect_uri', 'scope', 'state', 'code_challenge', 'code_challenge_method', 'response_type')):
-                raise OAuthError('invalid_request', 'Provide each authorization parameter exactly once')
-            scopes = validate_authorization(**{key: params.get(key, '') for key in (
-                'client_id', 'redirect_uri', 'scope', 'state', 'code_challenge', 'code_challenge_method', 'response_type')})
-            require_delegation_context(scopes, flow, metadata=True)
-            rev = approved(params['client_id'], params['redirect_uri'])
-            if not rev:
-                raise OAuthError('invalid_request', 'Application is no longer available')
+            params, scopes, flow, rev = authorization_details(request.GET)
             response = JsonResponse(dict(id=rev.application.client_id, name=rev.name, description=rev.description, icon_url=rev.icon_url,
                                          callback=params['redirect_uri'], scopes=scopes, permission_groups=permission_groups(scopes),
                                          **(dict(parameters=flow.parameters, target_space=dict(id=flow.space_id, slug=flow.space.slug, name=flow.space.name) if flow.space_id else None, purpose=flow.purpose) if flow else {})))

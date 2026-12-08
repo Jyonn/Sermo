@@ -23,8 +23,10 @@ from Chat.research_chronelle import ResearchChronelleView
 from Chat.research_meetings import ResearchMeetingView
 from PlatformAdmin.frontend_releases import FrontendReleaseView, FrontendReleasePublishView
 from Message.live_transcription import VoiceStreamTicketView, AdminVoiceStreamTicketView
+from User.oauth_start import oauth_start
 
 urlpatterns = [
+    path('oauth/start', oauth_start, name='oauth start'),
     path('messages/voice-stream-ticket', VoiceStreamTicketView.as_view()),
     path('spaces/admin/voice-stream-ticket', AdminVoiceStreamTicketView.as_view()),
     path('frontend/releases',FrontendReleaseView.as_view()),
