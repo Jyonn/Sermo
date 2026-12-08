@@ -128,7 +128,7 @@ class MessageView(View):
             from Chat.weather_city import recall_city_request
             recall_city_request(message, request.user)
             return OK
-        if message.type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.OFFICIAL_NOTICE, MessageTypeChoice.SUBMISSION_INVITE):
+        if message.is_protected_notice:
             raise MessageErrors.SYSTEM_MESSAGE_FORBIDDEN
         if not message.is_visible_to(request.user):
             raise MessageErrors.NOT_A_MEMBER
@@ -248,7 +248,7 @@ class MessageBatchView(View):
             for message in messages:
                 if not message.chat.has_active_member(request.user):
                     raise MessageErrors.NOT_A_MEMBER
-                if message.type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.OFFICIAL_NOTICE, MessageTypeChoice.SUBMISSION_INVITE):
+                if message.is_protected_notice:
                     raise MessageErrors.SYSTEM_MESSAGE_FORBIDDEN
             for message in messages:
                 if not message.retention_marks.filter(user=request.user).exists():
@@ -383,8 +383,6 @@ class PinnedMessageView(View):
     def post(self, request: Request):
         if not request.query.message.is_visible_to(request.user):
             raise MessageErrors.NOT_A_MEMBER
-        if request.query.message.type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.OFFICIAL_NOTICE, MessageTypeChoice.SUBMISSION_INVITE):
-            raise MessageErrors.SYSTEM_MESSAGE_FORBIDDEN
         PinnedMessage.pin(request.query.message, request.user)
         pin = PinnedMessage.aggregate_for_message(request.query.message)
         return PinnedMessage.aggregate_json(pin, request=request)
@@ -394,8 +392,6 @@ class PinnedMessageView(View):
     def delete(self, request: Request):
         if not request.query.message.is_visible_to(request.user):
             raise MessageErrors.NOT_A_MEMBER
-        if request.query.message.type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.OFFICIAL_NOTICE, MessageTypeChoice.SUBMISSION_INVITE):
-            raise MessageErrors.SYSTEM_MESSAGE_FORBIDDEN
         PinnedMessage.unpin(request.query.message, request.user)
         return OK
 

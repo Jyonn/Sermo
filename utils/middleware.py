@@ -3,6 +3,7 @@ import json
 from django.http import HttpResponse
 from django.middleware.gzip import GZipMiddleware
 from django.utils.functional import Promise
+from django.utils.cache import patch_vary_headers
 
 from smartdjango.error import Error, OK
 
@@ -81,6 +82,8 @@ class APIPacker:
         )
         if request.path.rstrip('/') in private_paths or request.path.startswith('/users/me/chronelle') or research_calendar:
             response['Cache-Control'] = 'no-store, private'
+        if getattr(request, '_varies_on_message_accept', False):
+            patch_vary_headers(response, ['Accept'])
         return response
 
     @classmethod

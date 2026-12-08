@@ -2,6 +2,7 @@ import json
 from datetime import timedelta
 
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from django.views import View
 
@@ -21,8 +22,8 @@ CITY_REQUEST_PREFIX = '{"kind":"system","event":"weather_city_request",'
 
 def latest_share(chat_id, user_id):
     return Message.objects.filter(
-        chat_id=chat_id, user_id=user_id, type=MessageTypeChoice.SYSTEM,
-        content__startswith=CITY_REQUEST_PREFIX, content__contains='"weather_city_status":"shared"',
+        Q(type=MessageTypeChoice.WEATHER_CITY_REQUEST) | Q(type=MessageTypeChoice.SYSTEM, content__startswith=CITY_REQUEST_PREFIX),
+        chat_id=chat_id, user_id=user_id, content__contains='"weather_city_status":"shared"',
     ).order_by('-id')
 
 
@@ -73,6 +74,8 @@ def recall_city_request(message, user):
         raise MessageErrors.NOT_EXISTS
     if message.user_id != user.pk:
         raise MessageErrors.NOT_OWNER
+    if message.pins.exists():
+        raise MessageErrors.MESSAGE_LOCKED
     window = Message.VIP_RECALL_WINDOW if user.is_permanent_vip else timedelta(minutes=2)
     if timezone.now() - message.created_at > window:
         raise MessageErrors.RECALL_WINDOW_EXPIRED
@@ -145,10 +148,11 @@ class ChatWeatherRequestView(View):
             pending = value.get('pending')
             message = Message.objects.filter(pk=pending, chat=chat, user=request.user, is_deleted=False).first() if pending else None
             if message is None:
-                message = Message.create_system(chat, request.user, CITY_REQUEST_EVENT,
-                                                weather_city_recipient_id=peer.user_id,
-                                                weather_city_status='pending')
+                payload = dict(kind=CITY_REQUEST_EVENT, weather_city_recipient_id=peer.user_id, weather_city_status='pending')
+                message = Message.objects.create(chat=chat, user=request.user, type=MessageTypeChoice.WEATHER_CITY_REQUEST,
+                                                 content=json.dumps(payload, separators=(',', ':')))
                 decorate_message(message)
+                MessageEvent.record_created(message)
                 Chat.objects.filter(pk=chat.pk).update(last_chat_at=message.created_at)
                 value.update(pending=message.pk, apply=True)
                 save(chat, request.user, value)
@@ -168,10 +172,10 @@ class ChatWeatherResponseView(View):
             if peer is None:
                 return fail('weather_chat_unavailable', 404)
             message = Message.objects.select_for_update().filter(
-                pk=message_id, type=MessageTypeChoice.SYSTEM, chat=chat, user_id=peer.user_id, is_deleted=False,
+                pk=message_id, chat=chat, user_id=peer.user_id, is_deleted=False,
             ).first()
-            payload = Message._parse_payload(message.content) if message else {}
-            if payload.get('event') != CITY_REQUEST_EVENT or payload.get('weather_city_recipient_id') != request.user.pk or not message.is_visible_to(request.user):
+            payload = Message._parse_payload(message.content) if message and message.is_weather_city_request else {}
+            if payload.get('weather_city_recipient_id') != request.user.pk or not message.is_visible_to(request.user):
                 return fail('weather_request_unavailable', 404)
             if payload.get('weather_city_status') != 'pending':
                 return fail('weather_request_answered', 409)

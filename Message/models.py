@@ -64,6 +64,7 @@ class MessageTypeChoice(Choice):
     RESEARCH_REPLY = 18
     FLASH_IMAGE = 19
     CHRONELLE_INVITE = 20
+    WEATHER_CITY_REQUEST = 21
 
 
 class MessageEventTypeChoice(Choice):
@@ -895,7 +896,7 @@ class Message(models.Model):
     @classmethod
     @transaction.atomic
     def create(cls, chat: Chat, user: User, message_type, content, reply_to=None, client_message_id=None, mention_user_ids=None, media_resource=None, *, flash_image=False, is_anonymous=False, anonymous_token=''):
-        if message_type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.FORWARD_BUNDLE, MessageTypeChoice.OFFICIAL_NOTICE, MessageTypeChoice.SUBMISSION_INVITE, MessageTypeChoice.VOICE_CALL, MessageTypeChoice.CHRONELLE_INVITE):
+        if message_type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.FORWARD_BUNDLE, MessageTypeChoice.OFFICIAL_NOTICE, MessageTypeChoice.SUBMISSION_INVITE, MessageTypeChoice.VOICE_CALL, MessageTypeChoice.CHRONELLE_INVITE, MessageTypeChoice.WEATHER_CITY_REQUEST):
             raise MessageErrors.SYSTEM_MESSAGE_FORBIDDEN
         if message_type == MessageTypeChoice.FLASH_IMAGE and (not flash_image or media_resource is not None):
             raise MessageErrors.PAYLOAD_INVALID
@@ -1213,7 +1214,7 @@ class Message(models.Model):
         chat.require_user_message_allowed(user)
         if source.type == MessageTypeChoice.AUDIO and source.user_id != user.pk:
             raise MessageErrors.FORWARD_AUDIO_BUNDLE_ONLY
-        if source.type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.OFFICIAL_NOTICE, MessageTypeChoice.SUBMISSION_INVITE, MessageTypeChoice.MAP_ACCESS, MessageTypeChoice.FORWARD_BUNDLE, MessageTypeChoice.VOICE_CALL, MessageTypeChoice.CHRONELLE_INVITE):
+        if source.type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.OFFICIAL_NOTICE, MessageTypeChoice.SUBMISSION_INVITE, MessageTypeChoice.MAP_ACCESS, MessageTypeChoice.FORWARD_BUNDLE, MessageTypeChoice.VOICE_CALL, MessageTypeChoice.CHRONELLE_INVITE, MessageTypeChoice.WEATHER_CITY_REQUEST):
             raise MessageErrors.FORWARD_UNSUPPORTED
         if not chat.has_active_member(user):
             raise MessageErrors.NOT_A_MEMBER
@@ -1824,14 +1825,20 @@ class Message(models.Model):
             if link_preview is not None:
                 payload['link_preview'] = link_preview.jsonl()
             return payload
+        if self.is_weather_city_request:
+            from Chat.weather_city import shared_city_name
+            payload = self._parse_payload(self.content)
+            viewer = self._viewer_from_request(request)
+            name = shared_city_name(self, payload, viewer)
+            result = dict(kind='weather_city_request', text=self.weather_city_request_text(viewer), **{
+                key: payload[key] for key in ('weather_city_status', 'weather_city_recipient_id') if key in payload
+            })
+            if name:
+                result['weather_city_name'] = name
+            return result
         if self.type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.OFFICIAL_NOTICE):
             payload = self._parse_payload(self.content)
             if payload.get('kind') in {'system', 'official_notice'}:
-                if payload.get('event') == 'weather_city_request':
-                    from Chat.weather_city import shared_city_name
-                    name = shared_city_name(self, payload, self._viewer_from_request(request))
-                    if name:
-                        payload['weather_city_name'] = name
                 payload['text'] = self.system_message_text(
                     self._viewer_from_request(request),
                 )
@@ -1983,6 +1990,8 @@ class Message(models.Model):
         return None
 
     def preview_text(self):
+        if self.is_weather_city_request:
+            return self.weather_city_request_text()
         if self.type == MessageTypeChoice.VOICE_CALL:
             return str(_('Call'))
         if self.type == MessageTypeChoice.TEXT:
@@ -2055,8 +2064,19 @@ class Message(models.Model):
     def jsonl(self, request: HttpRequest = None, include_deleted: bool = False, *, include_audio_transcript=False):
         viewer = self._viewer_from_request(request)
         is_mine = bool(viewer and viewer.pk == self.user_id)
-        content = self.system_message_text(viewer) if self.type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.OFFICIAL_NOTICE) else self.preview_text()
         message_payload = self._payload_for_type(request=request)
+        message_type = self.type
+        if message_payload.get('kind') == 'weather_city_request':
+            content = message_payload['text']
+            if request is not None:
+                request._varies_on_message_accept = True
+            if request is not None and 'message-kinds=weather-city-request' in request.headers.get('Accept', ''):
+                message_type = MessageTypeChoice.WEATHER_CITY_REQUEST
+            else:
+                message_type = MessageTypeChoice.SYSTEM
+                message_payload.update(kind='system', event='weather_city_request', actor_user_id=self.user_id, actor_name=self.user.name)
+        else:
+            content = self.system_message_text(viewer) if self.type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.OFFICIAL_NOTICE) else self.preview_text()
         min_client_version = self.MIN_CLIENT_VERSION_BY_TYPE.get(self.type)
         if self.type == MessageTypeChoice.CHRONELLE_INVITE and message_payload['calendar_invitation'].get('open_signup'):
             min_client_version = '2026.12.05.14'
@@ -2064,7 +2084,7 @@ class Message(models.Model):
             message_id=self.id,
             client_message_id=self.client_message_id if not self.is_anonymous or is_mine else None,
             user=self._dictify_user(),
-            type=self.type,
+            type=message_type,
             content=content,
             payload=message_payload,
             reply_to=self._reply_to_payload(request=request),
@@ -2169,12 +2189,27 @@ class Message(models.Model):
 
     @property
     def is_weather_city_request(self):
-        return self.type == MessageTypeChoice.SYSTEM and self._parse_payload(self.content).get('event') == 'weather_city_request'
+        return self.type == MessageTypeChoice.WEATHER_CITY_REQUEST or (
+            self.type == MessageTypeChoice.SYSTEM and 'weather_city_request' in self.content
+            and self._parse_payload(self.content).get('event') == 'weather_city_request'
+        )
+
+    def weather_city_request_text(self, viewer=None):
+        recipient = self._parse_payload(self.content).get('weather_city_recipient_id')
+        with override(getattr(viewer, 'language', None)):
+            actor = _('Me') if getattr(viewer, 'pk', None) == self.user_id else self.user.name
+            if getattr(viewer, 'pk', None) == recipient:
+                return _('%(actor)s asked you to share your city') % dict(actor=actor)
+            return _('%(actor)s asked for the city to use for chat weather') % dict(actor=actor)
+
+    @property
+    def is_protected_notice(self):
+        return self.type in (MessageTypeChoice.OFFICIAL_NOTICE, MessageTypeChoice.SUBMISSION_INVITE) or (
+            self.type == MessageTypeChoice.SYSTEM and not self.is_weather_city_request
+        )
 
     def remove(self):
-        if self.type in (MessageTypeChoice.OFFICIAL_NOTICE, MessageTypeChoice.SUBMISSION_INVITE, MessageTypeChoice.CHRONELLE_INVITE) or (
-            self.type == MessageTypeChoice.SYSTEM and not self.is_weather_city_request
-        ):
+        if self.is_protected_notice or self.type == MessageTypeChoice.CHRONELLE_INVITE:
             raise MessageErrors.SYSTEM_MESSAGE_FORBIDDEN
         if self.is_deleted:
             return
@@ -2190,7 +2225,7 @@ class Message(models.Model):
                 MediaResource.objects.get(id=resource_id).recalculate_reference_count()
 
     def hide_for(self, user: User):
-        if self.type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.OFFICIAL_NOTICE, MessageTypeChoice.SUBMISSION_INVITE):
+        if self.is_protected_notice:
             raise MessageErrors.SYSTEM_MESSAGE_FORBIDDEN
         state, created = MessageUserState.objects.get_or_create(message=self, user=user)
         if created:
@@ -2576,7 +2611,7 @@ class PinnedMessage(models.Model):
 
     @classmethod
     def pin(cls, message, user):
-        if message.type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.OFFICIAL_NOTICE, MessageTypeChoice.SUBMISSION_INVITE):
+        if message.is_protected_notice:
             raise MessageErrors.SYSTEM_MESSAGE_FORBIDDEN
         chat = message.chat
         with transaction.atomic():
@@ -2591,6 +2626,8 @@ class PinnedMessage(models.Model):
                 Chat.objects.select_for_update().only('id').get(pk=chat.pk)
                 cls.require_manage_permission(chat, user)
 
+            if message.is_weather_city_request and not Message.objects.filter(pk=message.pk, is_deleted=False).exists():
+                raise MessageErrors.NOT_EXISTS
             existing = cls.objects.filter(message=message, pinned_by=user).first()
             if existing is not None:
                 return existing
@@ -2632,7 +2669,7 @@ class PinnedMessage(models.Model):
 
     @classmethod
     def unpin(cls, message, user):
-        if message.type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.OFFICIAL_NOTICE, MessageTypeChoice.SUBMISSION_INVITE):
+        if message.is_protected_notice:
             raise MessageErrors.SYSTEM_MESSAGE_FORBIDDEN
         cls.require_manage_permission(message.chat, user)
         pins = cls.objects.filter(message=message)

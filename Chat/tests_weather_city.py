@@ -5,7 +5,7 @@ from django.test import RequestFactory, TestCase
 
 from Chat.models import Chat, ChatMember, ChatMemberStatusChoice, ChatReadState, ChatTypeChoice
 from Chat.weather_city import preferences, save
-from Message.models import Message, MessageEvent, MessageEventTypeChoice, MessageTypeChoice
+from Message.models import Message, MessageEvent, MessageEventTypeChoice, MessageTypeChoice, PinnedMessage
 from Space.models import Space
 from User.models import User
 from utils.auth import get_login_token
@@ -27,8 +27,9 @@ class ChatWeatherCityTests(TestCase):
         self.chat = Chat.get_or_create_direct(self.user, self.peer)
         self.route = f'/chats/{self.chat.pk}/weather-city'
 
-    def call(self, user, path=None, *, body=None):
+    def call(self, user, path=None, *, body=None, accept='application/json; message-kinds=weather-city-request'):
         headers = {'HTTP_AUTHORIZATION': f"Bearer {get_login_token(user)['auth']}"}
+        headers['HTTP_ACCEPT'] = accept
         if body is None:
             return self.client.get(path or self.route, **headers)
         return self.client.post(path or self.route, body, content_type='application/json', **headers)
@@ -59,7 +60,14 @@ class ChatWeatherCityTests(TestCase):
 
     def test_only_recipient_can_answer_once_and_only_requester_gets_shared_city(self):
         message = self.send()
-        self.assertEqual(message['type'], MessageTypeChoice.SYSTEM)
+        self.assertEqual(message['type'], MessageTypeChoice.WEATHER_CITY_REQUEST)
+        self.assertEqual(message['payload']['kind'], 'weather_city_request')
+        self.assertEqual(Message.objects.get(pk=message['message_id']).type, MessageTypeChoice.WEATHER_CITY_REQUEST)
+        legacy = self.call(self.user, self.route + '/request', body={}, accept='application/json')
+        self.assertIn('Accept', legacy['Vary'])
+        legacy_message = legacy.json()['body']['message']
+        self.assertEqual(legacy_message['type'], MessageTypeChoice.SYSTEM)
+        self.assertEqual(legacy_message['payload']['event'], 'weather_city_request')
         self.assertEqual(message['payload']['weather_city_recipient_id'], self.peer.pk)
         self.assertEqual(message['payload']['weather_city_status'], 'pending')
         self.assertEqual(ChatReadState.unread_count(self.chat, self.peer), 1)
@@ -87,7 +95,7 @@ class ChatWeatherCityTests(TestCase):
         report = self.call(self.user).json()['body']
         self.assertEqual((report['source'], report['city']['id'], report['pending_request_id']), ('shared', self.california, None))
         self.assertIsNone(self.call(self.peer).json()['body']['shared_city'])
-        self.assertEqual(Message.objects.filter(chat=self.chat, type=MessageTypeChoice.SYSTEM).count(), 2)
+        self.assertEqual(Message.objects.filter(chat=self.chat, type=MessageTypeChoice.SYSTEM).count(), 1)
         self.assertEqual(MessageEvent.objects.filter(chat=self.chat, type=MessageEventTypeChoice.UPDATED).count(), 1)
 
     def test_decline_and_a_later_share_preserve_a_manually_changed_city(self):
@@ -118,6 +126,28 @@ class ChatWeatherCityTests(TestCase):
         self.assertEqual(self.call(self.peer, f'{self.route}/request/{message_id}', body={'action': 'decline'}).status_code, 404)
         self.assertTrue(Message.objects.get(pk=message_id).is_deleted)
         self.assertNotEqual(self.send()['message_id'], message_id)
+
+    def test_legacy_request_supports_pin_unpin_reply_and_local_delete(self):
+        message_id = self.send()['message_id']
+        message = Message.objects.get(pk=message_id)
+        payload = Message._parse_payload(message.content)
+        message.type = MessageTypeChoice.SYSTEM
+        message.content = json.dumps({'kind': 'system', 'event': 'weather_city_request',
+                                      **{key: value for key, value in payload.items() if key != 'kind'}}, separators=(',', ':'))
+        message.save(update_fields=['type', 'content'])
+        pinned = PinnedMessage.pin(message, self.peer)
+        self.assertEqual(pinned.message_id, message_id)
+        path = f'/messages/?message_id={message_id}'
+        auth = {'HTTP_AUTHORIZATION': f"Bearer {get_login_token(self.user)['auth']}"}
+        self.assertGreaterEqual(self.client.delete(path + '&scope=everyone', **auth).status_code, 400)
+        PinnedMessage.unpin(message, self.peer)
+        reply = Message.objects.create(chat=self.chat, user=self.peer, type=MessageTypeChoice.TEXT, content='Reply', reply_to=message)
+        reply_text = reply.jsonl()['reply_to']['content']
+        self.assertNotIn('weather_city_request', str(reply_text))
+        self.assertEqual(self.client.delete(path + '&scope=me', **auth).status_code, 200)
+        self.assertFalse(message.is_visible_to(self.user))
+        self.assertTrue(message.is_visible_to(self.peer))
+        self.assertEqual(self.call(self.peer, f'{self.route}/request/{message_id}', body={'action': 'decline'}).status_code, 200)
 
     def test_legacy_city_label_does_not_switch_when_a_new_city_is_shared(self):
         first_id = self.send()['message_id']
