@@ -1157,3 +1157,30 @@ msgstr "%(actor)s 请求提供你的城市"
 
 msgid "%(actor)s asked for the city to use for chat weather"
 msgstr "%(actor)s 发起了天气城市请求"
+
+msgid "%(actor)s shared their city"
+msgstr "%(actor)s 已分享城市"
+
+msgid "%(actor)s declined to share their city"
+msgstr "%(actor)s 拒绝分享城市"
+
+msgid "%(actor)s joined the open invitation"
+msgstr "%(actor)s 加入了公开邀约"
+
+msgid "calendar invitation"
+msgstr "日程邀约"
+
+msgid "research invitation"
+msgstr "科研邀请"
+
+msgid "submission invitation"
+msgstr "投稿协作邀请"
+
+msgid "invitation"
+msgstr "邀请"
+
+msgid "%(actor)s accepted the %(invitation)s"
+msgstr "%(actor)s 接受了%(invitation)s"
+
+msgid "%(actor)s declined the %(invitation)s"
+msgstr "%(actor)s 拒绝了%(invitation)s"

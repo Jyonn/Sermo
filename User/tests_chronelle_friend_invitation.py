@@ -91,7 +91,8 @@ class ChronelleFriendInvitationTests(TestCase):
             result = receipt(respond, detail)
             self.assertEqual(result.status_code, 200, result.content)
             self.assertEqual(result.json()['body'], detail)
-        self.assertEqual(Message.objects.filter(type=MessageTypeChoice.CHRONELLE_INVITE).count(), 2)
+        self.assertEqual(Message.objects.filter(type=MessageTypeChoice.CHRONELLE_INVITE).count(), 1)
+        self.assertEqual(Message.objects.filter(chat=message.chat, type=MessageTypeChoice.SYSTEM, user=self.other).count(), 1)
         self.assertEqual(message.sync_events.filter(type=MessageEventTypeChoice.UPDATED).count(), 1)
         remote.assert_not_called()
 
@@ -148,12 +149,12 @@ class ChronelleFriendInvitationTests(TestCase):
 
     @patch('User.chronelle_friend_invitation.check_user_text')
     @patch('User.chronelle_friend_invitation.remote')
-    def test_acceptance_updates_invitation_and_sends_one_reply_card(self, remote, _):
+    def test_acceptance_updates_invitation_and_sends_one_system_response(self, remote, _):
         self.check_response(remote, 'accept', 'accepted')
 
     @patch('User.chronelle_friend_invitation.check_user_text')
     @patch('User.chronelle_friend_invitation.remote')
-    def test_decline_updates_invitation_and_sends_one_reply_card(self, remote, _):
+    def test_decline_updates_invitation_and_sends_one_system_response(self, remote, _):
         self.check_response(remote, 'decline', 'declined')
 
     def check_response(self, remote, action, status):
@@ -199,14 +200,12 @@ class ChronelleFriendInvitationTests(TestCase):
         message.refresh_from_db()
         self.assertEqual(message.jsonl()['payload']['calendar_invitation']['status'], status)
         self.assertEqual(message.sync_events.filter(type=MessageEventTypeChoice.UPDATED).count(), 1)
-        reply = Message.objects.get(chat=message.chat, user=self.other, type=MessageTypeChoice.CHRONELLE_INVITE)
+        reply = Message.objects.get(chat=message.chat, user=self.other, type=MessageTypeChoice.SYSTEM)
         self.assertTrue(MessageEvent.visible_for_user(self.user).filter(message=reply).exists())
         self.assertFalse(MessageEvent.visible_for_user(outsider).filter(message=reply).exists())
-        card = reply.jsonl()['payload']['calendar_invitation']
-        self.assertEqual(card, {
-            **{key: result[key] for key in ('title', 'start', 'end', 'timezone')},
-            'status': status, 'response_to': message.pk,
-        })
+        card = reply.jsonl()['payload']
+        self.assertEqual((card['event'], card['target_message_id'], card['invitation_kind'], card['invitation_outcome']),
+                         ('invitation_response', message.pk, 'calendar', status))
         self.assertEqual(reply.sync_events.filter(type=MessageEventTypeChoice.CREATED).count(), 1)
         self.assertEqual(NotificationEvent.objects.filter(user=self.user, payload__message_id=reply.pk).count(), 1)
         self.assertEqual(self.call(path=f'/users/chronelle/invitations/{reply.pk}').status_code, 404)

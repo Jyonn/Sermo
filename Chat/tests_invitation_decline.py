@@ -5,6 +5,7 @@ from Chat.models import (Chat, ChatMember, ChatPurposeChoice, ChatTypeChoice, Re
                          SubmissionInvite, SubmissionInviteStatusChoice, SubmissionMemberRoleChoice)
 from Space.models import Space
 from Chat.validators import ChatErrors
+from Message.models import Message, MessageEventTypeChoice, MessageTypeChoice
 from User.models import User
 from utils import auth
 
@@ -33,6 +34,8 @@ class InvitationDeclineTests(TestCase):
 
     def test_recipient_declines_without_joining_and_repeat_is_idempotent(self):
         invitation = self.invite()
+        Chat.ensure_direct_friendship(self.sender, self.recipient)
+        original = Message.create_submission_invite(invitation)
         self.assertTrue(invitation.jsonl(self.recipient)['can_decline'])
         before = ChatMember.objects.filter(chat=self.chat).count()
         for _ in range(2):
@@ -44,6 +47,11 @@ class InvitationDeclineTests(TestCase):
         self.assertEqual(ChatMember.objects.filter(chat=self.chat).count(), before)
         self.assertFalse(ChatMember.objects.filter(chat=self.chat, user=self.recipient).exists())
         self.assert_error(self.call(invitation, method='post'), ChatErrors.SUBMISSION_INVITE_CLOSED)
+        reply = Message.objects.get(chat=original.chat, type=MessageTypeChoice.SYSTEM)
+        payload = reply.jsonl()['payload']
+        self.assertEqual((payload['target_message_id'], payload['invitation_kind'], payload['invitation_outcome']),
+                         (original.pk, 'submission', 'declined'))
+        self.assertEqual(original.sync_events.filter(type=MessageEventTypeChoice.UPDATED).count(), 1)
 
     def test_sender_other_and_cross_space_cannot_decline(self):
         invitation = self.invite()
@@ -93,6 +101,8 @@ class InvitationDeclineTests(TestCase):
                                    chat_type=ChatTypeChoice.GROUP, purpose=ChatPurposeChoice.RESEARCH)
         project = ResearchProject.objects.create(chat=chat, start=date(2026, 11, 6))
         invitation = self.invite(chat)
+        Chat.ensure_direct_friendship(self.sender, self.recipient)
+        original = Message.create_submission_invite(invitation)
         revision = project.revision
         self.assertEqual(self.call(invitation).status_code, 200)
         project.refresh_from_db()
@@ -101,3 +111,7 @@ class InvitationDeclineTests(TestCase):
         project.refresh_from_db()
         self.assertEqual(project.revision, revision + 1)
         self.assertFalse(ChatMember.objects.filter(chat=chat, user=self.recipient).exists())
+        reply = Message.objects.get(chat=original.chat, type=MessageTypeChoice.SYSTEM)
+        payload = reply.jsonl()['payload']
+        self.assertEqual((payload['target_message_id'], payload['invitation_kind'], payload['invitation_outcome']),
+                         (original.pk, 'research', 'declined'))

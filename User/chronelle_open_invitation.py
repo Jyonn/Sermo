@@ -109,6 +109,7 @@ def receive_open_invitation_result(user, action, context, result):
                 joined_users.append(user.pk)
                 message.content = json.dumps(payload, ensure_ascii=False)
                 message.save(update_fields=['content'])
+                Message.create_invitation_response(message, user, 'open_calendar', 'joined')
             return {**result, **invitation_people(message, payload), 'chat_id': chat.pk}
         chat.require_user_message_allowed(user)
         invitation_id = str(UUID(result['id']))

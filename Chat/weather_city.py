@@ -205,4 +205,5 @@ class ChatWeatherResponseView(View):
             message.content = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
             message.save(update_fields=['content'])
             MessageEvent.objects.create(message=message, chat=chat, actor=request.user, type=MessageEventTypeChoice.UPDATED)
-        return _private_result({'message': message.jsonl(request)})
+            response = Message.create_invitation_response(message, request.user, 'city', payload['weather_city_status'])
+        return _private_result({'message': message.jsonl(request), 'response_message': response.jsonl(request)})

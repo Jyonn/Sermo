@@ -1108,7 +1108,7 @@ class Message(models.Model):
         raise MessageErrors.NOT_A_MEMBER
 
     @classmethod
-    def create_system(cls, chat: Chat, user: User, event: str, *, media_resource=None, **details):
+    def create_system(cls, chat: Chat, user: User, event: str, *, media_resource=None, client_message_id=None, **details):
         if not chat.has_active_member(user):
             raise MessageErrors.NOT_A_MEMBER
         payload = {
@@ -1121,15 +1121,29 @@ class Message(models.Model):
         content = json.dumps(payload, separators=(',', ':'), ensure_ascii=False)
         if len(content) > cls.vldt.MAX_CONTENT_LENGTH:
             raise MessageErrors.CONTENT_TOO_LONG
-        message = cls.objects.create(
-            chat=chat,
-            user=user,
-            type=MessageTypeChoice.SYSTEM,
-            content=content,
-            media_resource=media_resource,
-        )
-        MessageEvent.record_created(message)
+        fields = dict(type=MessageTypeChoice.SYSTEM, content=content, media_resource=media_resource)
+        if client_message_id:
+            message, created = cls.objects.get_or_create(
+                chat=chat, user=user, client_message_id=client_message_id, defaults=fields,
+            )
+        else:
+            message = cls.objects.create(chat=chat, user=user, **fields)
+            created = True
+        if created:
+            MessageEvent.record_created(message)
+        message._was_created = created
         return message
+
+    @classmethod
+    def create_invitation_response(cls, target, actor, kind, outcome, *, client_message_id=None):
+        response = cls.create_system(
+            target.chat, actor, 'invitation_response',
+            client_message_id=client_message_id or f'invitation-response-{target.pk}',
+            target_message_id=target.pk, invitation_kind=kind, invitation_outcome=outcome,
+        )
+        if response._was_created:
+            Chat.objects.filter(pk=target.chat_id, last_chat_at__lt=response.created_at).update(last_chat_at=response.created_at)
+        return response
 
     @classmethod
     def create_official_notice(cls, recipient: User, actor: User, event: str, **details):
@@ -1163,20 +1177,36 @@ class Message(models.Model):
     @classmethod
     def create_submission_invite(cls, invitation):
         chat = Chat.get_or_create_direct(invitation.inviter, invitation.invitee)
-        content = json.dumps(
-            {'kind': 'submission_invite', 'invitation_id': invitation.id, 'research': invitation.chat.purpose == ChatPurposeChoice.RESEARCH},
-            separators=(',', ':'),
-        )
         message = cls.objects.create(
             chat=chat,
             user=invitation.inviter,
             type=MessageTypeChoice.SUBMISSION_INVITE,
-            content=content,
+            content=cls.submission_invite_content(invitation),
         )
         MessageEvent.record_created(message)
         from User.models import NotificationEvent
         NotificationEvent.emit_message_notifications(message, actor=invitation.inviter)
         return message
+
+    @staticmethod
+    def submission_invite_content(invitation):
+        return json.dumps(
+            {'kind': 'submission_invite', 'invitation_id': invitation.id, 'research': invitation.chat.purpose == ChatPurposeChoice.RESEARCH},
+            separators=(',', ':'),
+        )
+
+    @classmethod
+    def record_submission_invite_response(cls, invitation, actor, outcome):
+        target = cls.objects.filter(
+            type=MessageTypeChoice.SUBMISSION_INVITE, user_id=invitation.inviter_id,
+            content=cls.submission_invite_content(invitation), is_deleted=False, chat__is_deleted=False,
+            chat__space_id=invitation.chat.space_id,
+        ).select_related('chat').first()
+        if target is None or not target.chat.direct or not target.chat.has_active_member(actor):
+            return
+        MessageEvent.objects.create(message=target, chat=target.chat, actor=actor, type=MessageEventTypeChoice.UPDATED)
+        kind = 'research' if invitation.chat.purpose == ChatPurposeChoice.RESEARCH else 'submission'
+        cls.create_invitation_response(target, actor, kind, outcome)
 
     @classmethod
     def forward_individual(cls, source, chat: Chat, user: User):
@@ -1253,6 +1283,7 @@ class Message(models.Model):
         return queryset.filter(
             ~Q(type=MessageTypeChoice.SYSTEM)
             | Q(type=MessageTypeChoice.SYSTEM, content__startswith='{"kind":"system","event":"weather_city_request",')
+            | Q(type=MessageTypeChoice.SYSTEM, content__startswith='{"kind":"system","event":"invitation_response",')
         )
 
     @classmethod
@@ -1286,6 +1317,21 @@ class Message(models.Model):
                 if getattr(viewer, 'pk', None) == recipient:
                     return _('%(actor)s asked you to share your city') % dict(actor=actor)
                 return _('%(actor)s asked for the city to use for chat weather') % dict(actor=actor)
+            if event == 'invitation_response':
+                outcome = payload.get('invitation_outcome')
+                kind = payload.get('invitation_kind')
+                if kind == 'city':
+                    text = _('%(actor)s shared their city') if outcome == 'shared' else _('%(actor)s declined to share their city')
+                    return text % {'actor': actor}
+                if outcome == 'joined':
+                    return _('%(actor)s joined the open invitation') % {'actor': actor}
+                invitation = {
+                    'calendar': _('calendar invitation'),
+                    'research': _('research invitation'),
+                    'submission': _('submission invitation'),
+                }.get(kind, _('invitation'))
+                text = _('%(actor)s accepted the %(invitation)s') if outcome == 'accepted' else _('%(actor)s declined the %(invitation)s')
+                return text % {'actor': actor, 'invitation': invitation}
             if event == 'bgm_entrance':
                 return _('%(actor)s entered the chat with “%(song)s”') % dict(actor=actor, song=str(payload.get('song_title') or ''))
             if event == 'blocked_word_request':
@@ -1941,7 +1987,9 @@ class Message(models.Model):
             return str(_('Call'))
         if self.type == MessageTypeChoice.TEXT:
             return self.readable_text()
-        if self.type == MessageTypeChoice.OFFICIAL_NOTICE:
+        if self.type == MessageTypeChoice.OFFICIAL_NOTICE or (
+            self.type == MessageTypeChoice.SYSTEM and self._parse_payload(self.content).get('event') == 'invitation_response'
+        ):
             return self.system_message_text()
         if self.type == MessageTypeChoice.SUBMISSION_INVITE and self._parse_payload(self.content).get('research'):
             return '[课题邀请]'

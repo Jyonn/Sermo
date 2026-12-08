@@ -241,16 +241,11 @@ def deliver_response(message, actor, payload, detail, action, version):
             message.content = json.dumps({**current, **updates}, ensure_ascii=False)
             message.save(update_fields=['content'])
             MessageEvent.objects.create(message=message, chat=message.chat, actor=actor, type=MessageEventTypeChoice.UPDATED)
-        snapshot = {
-            'kind': 'chronelle_invite', 'response_to': message.pk, 'status': detail['status'],
-            **{key: updates.get(key, payload.get(key)) for key in ('title', 'start', 'end', 'timezone', 'all_day')},
-        }
-        reply, created = Message.objects.get_or_create(
-            chat=message.chat, user=actor, client_message_id=f'chronelle-response-{message.pk}-{version}',
-            defaults={'type': MessageTypeChoice.CHRONELLE_INVITE, 'content': json.dumps(snapshot, ensure_ascii=False)},
+        reply = Message.create_invitation_response(
+            message, actor, 'calendar', expected, client_message_id=f'chronelle-response-{message.pk}-{version}',
         )
-        if created:
-            publish_invitation_message(reply)
+        if reply._was_created:
+            NotificationEvent.emit_message_notifications(reply, actor=actor, include_system=True)
     return detail
 
 

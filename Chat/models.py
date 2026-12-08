@@ -1233,6 +1233,8 @@ class SubmissionInvite(models.Model):
                 raise ChatErrors.SUBMISSION_INVITE_CLOSED
             invitation.status = SubmissionInviteStatusChoice.DECLINED
             invitation.save(update_fields=['status', 'updated_at'])
+            from Message.models import Message
+            Message.record_submission_invite_response(invitation, user, 'declined')
             if project is not None:
                 project.revision += 1
                 project.save(update_fields=['revision', 'updated_at'])
@@ -1283,6 +1285,8 @@ class SubmissionInvite(models.Model):
             invitation.status = SubmissionInviteStatusChoice.ACCEPTED
             invitation.accepted_at = now
             invitation.save(update_fields=['status', 'accepted_at', 'updated_at'])
+            from Message.models import Message
+            Message.record_submission_invite_response(invitation, user, 'accepted')
             invitation.chat._emit_state_changed([user.id, invitation.inviter_id])
             self.status = invitation.status
             self.accepted_at = invitation.accepted_at

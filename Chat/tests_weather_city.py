@@ -75,12 +75,19 @@ class ChatWeatherCityTests(TestCase):
         self.assertEqual(answered.status_code, 200, answered.content)
         self.assertEqual(answered.json()['body']['message']['payload']['weather_city_status'], 'shared')
         self.assertEqual(answered.json()['body']['message']['payload']['weather_city_name'], '加利福尼亚州')
+        receipt = answered.json()['body']['response_message']
+        self.assertEqual(receipt['type'], MessageTypeChoice.SYSTEM)
+        self.assertEqual(receipt['user']['user_id'], self.peer.pk)
+        self.assertEqual(receipt['payload']['target_message_id'], message['message_id'])
+        self.assertEqual(receipt['payload']['invitation_outcome'], 'shared')
+        self.assertEqual(Message.latest_preview_for_user(self.chat, self.user).pk, receipt['message_id'])
+        self.assertEqual(ChatReadState.unread_count(self.chat, self.user), 1)
         self.assertNotIn(self.california, answered.content.decode())
         self.assertEqual(self.call(self.peer, route, body={'action': 'decline'}).status_code, 409)
         report = self.call(self.user).json()['body']
         self.assertEqual((report['source'], report['city']['id'], report['pending_request_id']), ('shared', self.california, None))
         self.assertIsNone(self.call(self.peer).json()['body']['shared_city'])
-        self.assertEqual(Message.objects.filter(chat=self.chat, type=MessageTypeChoice.SYSTEM).count(), 1)
+        self.assertEqual(Message.objects.filter(chat=self.chat, type=MessageTypeChoice.SYSTEM).count(), 2)
         self.assertEqual(MessageEvent.objects.filter(chat=self.chat, type=MessageEventTypeChoice.UPDATED).count(), 1)
 
     def test_decline_and_a_later_share_preserve_a_manually_changed_city(self):

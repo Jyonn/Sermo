@@ -3174,10 +3174,10 @@ class NotificationEvent(models.Model):
         return NotificationEventTypeChoice.DIRECT_MESSAGE
 
     @classmethod
-    def emit_message_notifications(cls, message, actor: User, enqueue=True):
+    def emit_message_notifications(cls, message, actor: User, enqueue=True, *, include_system=False):
         from Message.models import MessageTypeChoice
 
-        if message.type == MessageTypeChoice.SYSTEM:
+        if message.type == MessageTypeChoice.SYSTEM and not include_system:
             return []
         event_type = cls._message_event_type(message.chat)
         payload = dict(

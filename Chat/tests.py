@@ -258,6 +258,9 @@ class SubmissionChatTests(TestCase):
         self.assertTrue(chat.has_active_member(invited))
         self.assertEqual(member.joined_at, chat.created_at)
         self.assertIn(old_message.id, Message.visible_for_user(chat, invited).values_list('id', flat=True))
+        reply = Message.objects.get(chat=card.chat, user=invited, type=MessageTypeChoice.SYSTEM)
+        payload = reply.jsonl()['payload']
+        self.assertEqual((payload['target_message_id'], payload['invitation_outcome']), (card.pk, 'accepted'))
         with self.assertRaises(Exception):
             chat.leave(invited)
 
