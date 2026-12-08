@@ -1781,6 +1781,11 @@ class Message(models.Model):
         if self.type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.OFFICIAL_NOTICE):
             payload = self._parse_payload(self.content)
             if payload.get('kind') in {'system', 'official_notice'}:
+                if payload.get('event') == 'weather_city_request':
+                    from Chat.weather_city import shared_city_name
+                    name = shared_city_name(self, payload, self._viewer_from_request(request))
+                    if name:
+                        payload['weather_city_name'] = name
                 payload['text'] = self.system_message_text(
                     self._viewer_from_request(request),
                 )
@@ -2114,8 +2119,14 @@ class Message(models.Model):
             ),
         )
 
+    @property
+    def is_weather_city_request(self):
+        return self.type == MessageTypeChoice.SYSTEM and self._parse_payload(self.content).get('event') == 'weather_city_request'
+
     def remove(self):
-        if self.type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.OFFICIAL_NOTICE, MessageTypeChoice.SUBMISSION_INVITE, MessageTypeChoice.CHRONELLE_INVITE):
+        if self.type in (MessageTypeChoice.OFFICIAL_NOTICE, MessageTypeChoice.SUBMISSION_INVITE, MessageTypeChoice.CHRONELLE_INVITE) or (
+            self.type == MessageTypeChoice.SYSTEM and not self.is_weather_city_request
+        ):
             raise MessageErrors.SYSTEM_MESSAGE_FORBIDDEN
         if self.is_deleted:
             return

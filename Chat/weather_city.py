@@ -1,17 +1,44 @@
 import json
+from datetime import timedelta
 
 from django.db import transaction
+from django.utils import timezone
 from django.views import View
 
+from Activity.record_shop import decorate_message
 from Chat.models import Chat, ChatPurposeChoice, ChatUserPreference
 from Chat.research import fail
 from Message.models import Message, MessageEvent, MessageEventTypeChoice, MessageTypeChoice
+from Message.validators import MessageErrors
 from User.home_city import city_weather, place_payload
 from User.home_city_views import _body, _private_result
 from utils import auth
 
 
 CITY_REQUEST_EVENT = 'weather_city_request'
+CITY_REQUEST_PREFIX = '{"kind":"system","event":"weather_city_request",'
+
+
+def latest_share(chat_id, user_id):
+    return Message.objects.filter(
+        chat_id=chat_id, user_id=user_id, type=MessageTypeChoice.SYSTEM,
+        content__startswith=CITY_REQUEST_PREFIX, content__contains='"weather_city_status":"shared"',
+    ).order_by('-id')
+
+
+def shared_city_name(message, payload, viewer):
+    city_id = payload.pop('weather_city_id', '')
+    if payload.get('weather_city_status') != 'shared' or getattr(viewer, 'pk', None) not in (
+        message.user_id, payload.get('weather_city_recipient_id'),
+    ):
+        return None
+    if not city_id:
+        # Only the most recent old share has a known city.
+        latest_id = latest_share(message.chat_id, message.user_id).values_list('id', flat=True).first()
+        if latest_id == message.pk:
+            city_id = preferences(message.chat, message.user).get('shared', '')
+    city = place_payload(city_id, viewer.language)
+    return city.get('city', city['region']) if city else None
 
 
 def visible_chat(user, chat_id, *, lock=False):
@@ -34,6 +61,28 @@ def save(chat, user, value):
     preference = ChatUserPreference.ensure(chat, user)
     preference.weather_city = value
     preference.save(update_fields=['weather_city', 'updated_at'])
+
+
+@transaction.atomic
+def recall_city_request(message, user):
+    chat = visible_chat(user, message.chat_id, lock=True)
+    if chat is None:
+        raise MessageErrors.NOT_A_MEMBER
+    message = Message.objects.select_for_update().filter(pk=message.pk, is_deleted=False).first()
+    if message is None:
+        raise MessageErrors.NOT_EXISTS
+    if message.user_id != user.pk:
+        raise MessageErrors.NOT_OWNER
+    window = Message.VIP_RECALL_WINDOW if user.is_permanent_vip else timedelta(minutes=2)
+    if timezone.now() - message.created_at > window:
+        raise MessageErrors.RECALL_WINDOW_EXPIRED
+    message.remove()
+    value = preferences(chat, user)
+    if value.get('pending') == message.pk:
+        value.pop('pending')
+        value.pop('apply', None)
+        save(chat, user, value)
+    Message.create_system(chat, user, 'message_recalled')
 
 
 def report(chat, user, value, *, live=False):
@@ -99,6 +148,7 @@ class ChatWeatherRequestView(View):
                 message = Message.create_system(chat, request.user, CITY_REQUEST_EVENT,
                                                 weather_city_recipient_id=peer.user_id,
                                                 weather_city_status='pending')
+                decorate_message(message)
                 Chat.objects.filter(pk=chat.pk).update(last_chat_at=message.created_at)
                 value.update(pending=message.pk, apply=True)
                 save(chat, request.user, value)
@@ -136,7 +186,16 @@ class ChatWeatherResponseView(View):
                 if not isinstance(city_id, str) or not place_payload(city_id, request.user.language):
                     return fail('weather_city_invalid')
             if city_id:
+                if value.get('shared') and not value.get('shared_request'):
+                    earlier = latest_share(chat.pk, peer.user_id).first()
+                    earlier_payload = Message._parse_payload(earlier.content) if earlier else {}
+                    if earlier and not earlier_payload.get('weather_city_id'):
+                        earlier_payload['weather_city_id'] = value['shared']
+                        earlier.content = json.dumps(earlier_payload, ensure_ascii=False, separators=(',', ':'))
+                        earlier.save(update_fields=['content'])
                 value['shared'] = city_id
+                value['shared_request'] = message.pk
+                payload['weather_city_id'] = city_id
                 if value.get('apply'):
                     value['source'] = 'shared'
             value.pop('pending')

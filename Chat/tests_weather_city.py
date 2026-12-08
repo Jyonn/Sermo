@@ -1,8 +1,10 @@
+import json
 from unittest.mock import patch
 
-from django.test import TestCase
+from django.test import RequestFactory, TestCase
 
 from Chat.models import Chat, ChatMember, ChatMemberStatusChoice, ChatReadState, ChatTypeChoice
+from Chat.weather_city import preferences, save
 from Message.models import Message, MessageEvent, MessageEventTypeChoice, MessageTypeChoice
 from Space.models import Space
 from User.models import User
@@ -72,6 +74,7 @@ class ChatWeatherCityTests(TestCase):
         answered = self.call(self.peer, route, body={'action': 'home', 'city_id': self.california})
         self.assertEqual(answered.status_code, 200, answered.content)
         self.assertEqual(answered.json()['body']['message']['payload']['weather_city_status'], 'shared')
+        self.assertEqual(answered.json()['body']['message']['payload']['weather_city_name'], '加利福尼亚州')
         self.assertNotIn(self.california, answered.content.decode())
         self.assertEqual(self.call(self.peer, route, body={'action': 'decline'}).status_code, 409)
         report = self.call(self.user).json()['body']
@@ -94,3 +97,39 @@ class ChatWeatherCityTests(TestCase):
         self.assertEqual((report['source'], report['city']['id']), ('custom', self.guangzhou))
         self.assertEqual(report['shared_city']['id'], self.hangzhou)
         self.assertEqual(self.call(self.user, body={'source': 'shared'}).json()['body']['city']['id'], self.hangzhou)
+
+    def test_owner_can_recall_request_and_recipient_cannot_respond_after_recall(self):
+        message = self.send()
+        message_id = message['message_id']
+        path = f'/messages/?message_id={message_id}&scope=everyone'
+        def recall(user):
+            return self.client.delete(path, HTTP_AUTHORIZATION=f"Bearer {get_login_token(user)['auth']}")
+
+        self.assertGreaterEqual(recall(self.peer).status_code, 400)
+        self.assertEqual(recall(self.user).status_code, 200)
+        self.assertIsNone(self.call(self.user).json()['body']['pending_request_id'])
+        self.assertEqual(self.call(self.peer, f'{self.route}/request/{message_id}', body={'action': 'decline'}).status_code, 404)
+        self.assertTrue(Message.objects.get(pk=message_id).is_deleted)
+        self.assertNotEqual(self.send()['message_id'], message_id)
+
+    def test_legacy_city_label_does_not_switch_when_a_new_city_is_shared(self):
+        first_id = self.send()['message_id']
+        self.call(self.peer, f'{self.route}/request/{first_id}', body={'action': 'location', 'city_id': self.hangzhou})
+        first = Message.objects.get(pk=first_id)
+        payload = Message._parse_payload(first.content)
+        payload.pop('weather_city_id')
+        first.content = json.dumps(payload, separators=(',', ':'))
+        first.save(update_fields=['content'])
+        value = preferences(self.chat, self.user)
+        value.pop('shared_request')
+        save(self.chat, self.user, value)
+
+        request = RequestFactory().get('/messages/')
+        request.user = self.user
+        def city_name():
+            first.refresh_from_db()
+            return first.jsonl(request)['payload']['weather_city_name']
+        self.assertEqual(city_name(), '杭州')
+        second_id = self.send()['message_id']
+        self.call(self.peer, f'{self.route}/request/{second_id}', body={'action': 'location', 'city_id': self.guangzhou})
+        self.assertEqual(city_name(), '杭州')

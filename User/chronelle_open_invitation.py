@@ -31,17 +31,47 @@ def invitation_chat(user, chat_id):
     return chat
 
 
-def open_invitation(user, message_id):
+def open_invitation(user, message_id, *, lock=False):
     message = Message.objects.select_related('chat').filter(
         pk=message_id, type=MessageTypeChoice.CHRONELLE_INVITE, is_deleted=False, chat__is_deleted=False,
         chat__space_id=user.space_id, chat__purpose=ChatPurposeChoice.NORMAL,
     ).first()
     if not message or not message.chat.has_active_member(user) or not message.is_visible_to(user):
         raise BindingFailure('invitation_unavailable', 404)
+    if lock:
+        message = Message.objects.select_for_update().get(pk=message.pk)
     payload = Message._parse_payload(message.content)
     if not payload.get('open_signup') or not payload.get('invitation_id'):
         raise BindingFailure('invitation_unavailable', 404)
     return message, payload
+
+
+def person(user):
+    return {'user_id': user.pk, 'name': user.name, 'avatar_uri': user._dictify_avatar_uri(),
+            'avatar_cache_key': user._dictify_avatar_cache_key()}
+
+
+def invitation_people(message, payload, participants=None, client_id=None):
+    inviter = {'inviter': person(message.user)}
+    if not isinstance(participants, list) and 'joined_user_ids' not in payload:
+        return inviter
+    members = message.chat.active_members().exclude(user_id=message.user_id)
+    if isinstance(participants, list):
+        subjects = {value for value in participants if isinstance(value, str)}
+        accounts = ChronelleAccount.objects.filter(user_id__in=members.values('user_id')).select_related('user')
+        attendees = []
+        for account in accounts:
+            try:
+                binding = account_binding(account)
+            except BindingFailure:
+                continue
+            if binding['client_id'] == client_id and binding['subject'] in subjects:
+                attendees.append(account.user)
+    else:
+        attendees = [member.user for member in members.filter(
+            user_id__in=payload.get('joined_user_ids', []),
+        ).select_related('user')]
+    return {**inviter, 'attendees': [person(user) for user in sorted(attendees, key=lambda user: user.pk)]}
 
 
 def binding_for(user):
@@ -71,14 +101,20 @@ def receive_open_invitation_result(user, action, context, result):
         if not constant_time_compare(context['binding_context'], binding_context(user.pk, chat.pk, binding)):
             raise BindingFailure('binding_superseded')
         if action == 'open_join':
-            message, payload = open_invitation(user, context['message_id'])
+            message, payload = open_invitation(user, context['message_id'], lock=True)
             if message.chat_id != chat.pk or payload['invitation_id'] != context['invitation_id'] or result.get('joined') is not True:
                 raise BindingFailure('invitation_receipt_invalid', 403)
-            return {**result, 'chat_id': chat.pk}
+            joined_users = payload.setdefault('joined_user_ids', [])
+            if user.pk not in joined_users:
+                joined_users.append(user.pk)
+                message.content = json.dumps(payload, ensure_ascii=False)
+                message.save(update_fields=['content'])
+            return {**result, **invitation_people(message, payload), 'chat_id': chat.pk}
         chat.require_user_message_allowed(user)
         invitation_id = str(UUID(result['id']))
         content = {
             'kind': 'chronelle_invite', 'open_signup': True, 'invitation_id': invitation_id, 'status': 'open',
+            'joined_user_ids': [],
             **context['proposal'],
         }
         message, created = Message.objects.get_or_create(
@@ -137,14 +173,18 @@ class ChronelleOpenInvitationSignupView(PrivateInvitationView):
             message, payload = open_invitation(request.user, message_id)
             base, _ = authorization_site(request)
             try:
-                token = credentials(request.user, base)['access_token']
+                authorization = credentials(request.user, base)
+                token = authorization['access_token']
             except BindingFailure as error:
                 if error.code not in BINDING_REQUIRED:
                     raise
                 return {**{key: payload[key] for key in SNAPSHOT_FIELDS}, 'chat_id': message.chat_id,
+                        **invitation_people(message, payload),
+                        'organizer': message.user_id == request.user.pk,
                         'open_signup': True, 'status': 'open', 'binding_required': True, 'can_join': False}
             result = remote(base, f"/api/oauth/calendar/open-invitation/{payload['invitation_id']}/", method='GET', token=token)
-            detail = {key: value for key, value in result.items() if key != 'id'}
+            detail = {key: value for key, value in result.items() if key not in ('id', 'accepted_subjects')}
+            detail.update(invitation_people(message, payload, result.get('accepted_subjects'), authorization['binding']['client_id']))
             if detail.get('can_join'):
                 detail['groups'] = calendar_groups(base, token)
             return {**detail, 'chat_id': message.chat_id}

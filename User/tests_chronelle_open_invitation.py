@@ -78,5 +78,19 @@ class ChronelleOpenInvitationTests(TestCase):
             join = self.ticket(self.call(command, signup))
             self.assertEqual(join['action'], 'open_join')
             self.assertEqual(join['invitation_id'], result['id'])
-            self.assertEqual(self.receipt(join, {'joined': True, 'status': 'open'}).status_code, 200)
+            response = self.receipt(join, {'joined': True, 'status': 'open'})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()['body']['inviter']['user_id'], self.user.pk)
+            self.assertEqual([member['user_id'] for member in response.json()['body']['attendees']], [self.other.pk])
+            with patch('User.chronelle_open_invitation.remote', return_value={
+                'can_join': False, 'accepted_subjects': [self.bound_subject(self.other)],
+            }):
+                response = self.call(path=signup)
+                self.assertEqual(response.status_code, 200, response.content)
+                self.assertNotIn('accepted_subjects', response.json()['body'])
+                self.assertEqual([member['user_id'] for member in response.json()['body']['attendees']], [self.other.pk])
             self.assertEqual(Message.objects.filter(chat=chat).count(), 1)
+
+    def bound_subject(self, user):
+        from User.chronelle_open_invitation import binding_for
+        return binding_for(user)['subject']

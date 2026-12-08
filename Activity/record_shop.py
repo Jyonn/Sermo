@@ -440,7 +440,7 @@ def decorate_message(message, preference=UNRESOLVED_PREFERENCE, *, forwarded_sou
         separators.add(MessageTypeChoice.CHRONELLE_INVITE)
     groupable = (
         previous is not None and previous.user_id == message.user_id and not previous.is_anonymous
-        and previous.type not in separators
+        and (previous.type not in separators or previous.is_weather_city_request)
         and preceding.get('artist') == artist
         and (is_felt or previous.appearance.get('chat_bubble_style') == message.appearance.get('chat_bubble_style'))
         and abs((message.created_at - previous.created_at).total_seconds()) < 300

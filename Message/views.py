@@ -124,6 +124,10 @@ class MessageView(View):
     @analyse.query(MessageParams.message_id, MessageParams.delete_scope)
     def delete(self, request: Request):
         message: Message = request.query.message
+        if request.query.delete_scope == 'everyone' and message.is_weather_city_request:
+            from Chat.weather_city import recall_city_request
+            recall_city_request(message, request.user)
+            return OK
         if message.type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.OFFICIAL_NOTICE, MessageTypeChoice.SUBMISSION_INVITE):
             raise MessageErrors.SYSTEM_MESSAGE_FORBIDDEN
         if not message.is_visible_to(request.user):
