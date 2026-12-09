@@ -117,7 +117,7 @@ def locate_place(latitude, longitude, language):
 def city_weather(place_id):
     if not place_id:
         return None
-    key = f'home-city-weather:v2:{place_id}'
+    key = f'home-city-weather:v3:{place_id}'
     cached = cache.get(key)
     if cached is not None:
         return cached or None
@@ -126,7 +126,12 @@ def city_weather(place_id):
         return None
     endpoint = getattr(settings, 'CITY_WEATHER_FORECAST_URL', 'https://api.open-meteo.com/v1/forecast')
     api_key = getattr(settings, 'CITY_WEATHER_FORECAST_KEY', '')
-    parameters = {'latitude': row[6], 'longitude': row[7], 'current': 'weather_code,is_day'}
+    parameters = {
+        'latitude': row[6],
+        'longitude': row[7],
+        'current': 'weather_code,is_day,temperature_2m',
+        'temperature_unit': 'celsius',
+    }
     if api_key:
         parameters['apikey'] = api_key
     try:
@@ -137,6 +142,9 @@ def city_weather(place_id):
         if type(code) is not int or not 0 <= code <= 99 or type(is_day) is not int or is_day not in (0, 1):
             raise ValueError('Unexpected weather response')
         result = {'code': code, 'daylight': is_day == 1, 'expires_at': int(time.time()) + WEATHER_TTL}
+        temperature = current.get('temperature_2m')
+        if type(temperature) in (int, float) and math.isfinite(temperature):
+            result['temperature_celsius'] = temperature
     except (requests.RequestException, ValueError, KeyError, TypeError):
         cache.set(key, {}, timeout=120)
         return None

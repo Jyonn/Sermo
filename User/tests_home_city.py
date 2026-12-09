@@ -16,8 +16,8 @@ class HomeCityTests(TestCase):
         self.user = User.create(space=space, name='Member', language='zh-CN')
         self.headers = {'HTTP_AUTHORIZATION': f"Bearer {get_login_token(self.user)['auth']}"}
         self.route = '/users/me/home-city'
-        cache.delete('home-city-weather:v2:CN-CITY-3301')
-        cache.delete('home-city-weather:v2:CN-CITY-3301:request')
+        cache.delete('home-city-weather:v3:CN-CITY-3301')
+        cache.delete('home-city-weather:v3:CN-CITY-3301:request')
 
     def post(self, route, body):
         return self.client.post(route, body, content_type='application/json', **self.headers)
@@ -79,14 +79,17 @@ class HomeCityTests(TestCase):
     def test_forecast_uses_approximate_center_and_is_cached(self, get):
         self.post(self.route, {'id': 'CN-CITY-3301'})
         get.return_value = Mock()
-        get.return_value.json.return_value = {'current': {'weather_code': 85, 'is_day': 0}}
+        get.return_value.json.return_value = {'current': {'weather_code': 85, 'is_day': 0, 'temperature_2m': -2.4}}
         weather = self.client.get(self.route + '/weather', **self.headers).json()['body']
         self.assertEqual(weather['code'], 85)
+        self.assertEqual(weather['temperature_celsius'], -2.4)
         self.assertNotIn('kind', weather)
         self.assertFalse(weather['daylight'])
         self.assertEqual(self.client.get(self.route + '/weather', **self.headers).json()['body'], weather)
         get.assert_called_once()
         params = get.call_args.kwargs['params']
+        self.assertIn('temperature_2m', params['current'].split(','))
+        self.assertEqual(params['temperature_unit'], 'celsius')
         self.assertEqual(params['latitude'], round(params['latitude'], 2))
         self.assertEqual(params['longitude'], round(params['longitude'], 2))
         self.post('/users/me/personalization', {'chat_bubble_style': 'default', 'avatar_frame_style': 'weather-ink'})
@@ -102,6 +105,7 @@ class HomeCityTests(TestCase):
         self.assertNotEqual(self.client.get(self.route + '/weather').status_code, 200)
         weather = self.client.get(self.route + '/weather', {'id': 'US-CA'}, **self.headers).json()['body']
         self.assertEqual(weather['code'], 97)
+        self.assertNotIn('temperature_celsius', weather)
         self.assertTrue(weather['daylight'])
         self.assertAlmostEqual(get.call_args.kwargs['params']['latitude'], 30.27, places=1)
 
