@@ -5,12 +5,14 @@ from Message.views import ExternalMediaPreviewRefreshView, ExternalMediaPreviewV
 
 from Message.views import MessageHistoryManagementView
 from Message.monifa import MonifaOtpView
+from Message.pagora import PagoraSharePreviewView
 from Message.flash_images import FlashImageRevealView, FlashImageSendView
 
 urlpatterns = [
     path('flash-image', FlashImageSendView.as_view()),
     path('flash-image/reveal', FlashImageRevealView.as_view()),
     path('monifa-otp', MonifaOtpView.as_view()),
+    path('pagora-preview', PagoraSharePreviewView.as_view(), name='pagora share preview'),
     path('history', MessageHistoryManagementView.as_view(), name='history management'),
     path('copies', MessageCopyView.as_view(), name='message copy suggestions'),
     path('blob/<slug:blob_slug>/thumbnail', MessageBlobThumbnailView.as_view(), name='message blob thumbnail'),

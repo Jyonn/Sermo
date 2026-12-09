@@ -26,6 +26,7 @@ from Message.providers.douyin import DouyinProvider
 from Message.providers.xiaohongshu import XiaohongshuProvider
 from Message.providers.music import MusicProvider
 from Message.providers.stillfolio import StillfolioProvider
+from Message.providers import pagora
 from Message.providers import pocklo
 from Message.providers.monifa import MonifaProvider
 from Message.providers.drop import DropProvider
@@ -219,6 +220,9 @@ class LinkPreview(models.Model):
 
     @classmethod
     def normalize_public_url(cls, url: str):
+        pagora_reference = pagora.preview(url)
+        if pagora_reference:
+            return pagora_reference['url']
         parsed = urlparse((url or '').strip())
         if parsed.scheme not in ('http', 'https') or not parsed.netloc:
             return None
@@ -425,6 +429,9 @@ class LinkPreview(models.Model):
         if not current_url:
             raise ValueError('invalid url')
         requested_url = current_url
+        pagora_reference = pagora.preview(current_url)
+        if pagora_reference:
+            return pagora_reference
         drop = DropProvider.preview(current_url)
         if drop:
             return drop
@@ -539,6 +546,14 @@ class LinkPreview(models.Model):
             return None
         if not url:
             return None
+
+        pagora_reference = pagora.preview(url)
+        if pagora_reference:
+            preview, _ = cls.objects.get_or_create(
+                url_hash=cls.hash_url(url),
+                defaults={**pagora_reference, 'status': LinkPreviewStatusChoice.READY, 'fetched_at': timezone.now()},
+            )
+            return preview
 
         preview = cls.objects.filter(url_hash=cls.hash_url(url)).first()
         created = False
@@ -764,7 +779,7 @@ class LinkPreview(models.Model):
                 cover = sign_private_download_url(avatar_uri_for_key(key))
                 payload['image_url'] = cover
                 payload['provider_data'] = {**self.provider_data, 'cover_url': cover}
-        reference = DropProvider.preview(self.url) or MonifaProvider.preview(self.url)
+        reference = DropProvider.preview(self.url) or MonifaProvider.preview(self.url) or pagora.preview(self.url)
         if reference:
             payload.update(reference, status='ready')
         return payload
