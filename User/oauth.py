@@ -13,7 +13,7 @@ from django.utils import timezone
 from User.models import OAuthGrant, User
 from User.oauth_eligibility import eligibility
 from User.oauth_registry import DELEGATED_SCOPES, approved
-from User.oauth_scopes import LEGACY_SCOPES, COLLABORATION_SCOPES, available_scopes
+from User.oauth_scopes import LEGACY_SCOPES, COLLABORATION_SCOPES, FRIENDS_READ_SCOPE, available_scopes
 
 
 CODE_LIFETIME = timedelta(minutes=5)
@@ -59,6 +59,8 @@ def require_delegation_context(scopes, flow, *, metadata=False):
     delegated = set(scopes) & DELEGATED_SCOPES
     if not delegated:
         return
+    if flow is None and delegated == {FRIENDS_READ_SCOPE}:
+        return
     if flow is None or flow.purpose not in ('join','space_admin'):
         raise OAuthError('invalid_scope', 'A space-bound authorization request is required')
     if flow.purpose == 'space_admin' and not delegated <= COLLABORATION_SCOPES:
@@ -74,6 +76,7 @@ def authorize(user, *, client_id, redirect_uri, scope, state, code_challenge, co
     with transaction.atomic():
         current_user = User.objects.select_for_update().get(pk=user.pk)
         require_eligible_user(current_user)
+        target_space_id = None
         if flow:
             from User.oauth_requests import require_identity
             require_identity(flow, current_user)
@@ -82,8 +85,11 @@ def authorize(user, *, client_id, redirect_uri, scope, state, code_challenge, co
             # Conditional consumption also prevents replay on SQLite.
             if not type(flow).objects.filter(pk=flow.pk, used_at__isnull=True, cancelled_at__isnull=True).update(used_at=timezone.now()):
                 raise OAuthError('invalid_request', 'Authorization request already used')
+            target_space_id = flow.space_id
+        elif FRIENDS_READ_SCOPE in scopes:
+            target_space_id = current_user.space_id
         OAuthGrant.objects.create(
-            target_space_id=flow.space_id if flow else None, authorization_request=flow,
+            target_space_id=target_space_id, authorization_request=flow,
             user=current_user, client_id=client_id, redirect_uri=redirect_uri, scopes=scopes,
             code_challenge=code_challenge, code_hash=hashlib.sha256(code.encode()).hexdigest(),
             code_expires_at=timezone.now() + CODE_LIFETIME,
@@ -139,10 +145,14 @@ def verified_mainland_phone(user):
     return f'+86{digits}' if user.phone_verified_at and MAINLAND_PHONE_RE.fullmatch(digits) else None
 
 
+def oauth_subject(user):
+    return f'sermo:{user.space_id}:{user.id}'
+
+
 def userinfo(token):
     grant = grant_for_token(token)
     user = grant.user
-    payload = {'sub': f'sermo:{user.space_id}:{user.id}', 'space_id': user.space_id, 'space_slug': user.space.slug}
+    payload = {'sub': oauth_subject(user), 'space_id': user.space_id, 'space_slug': user.space.slug}
     if grant.authorization_request_id and grant.authorization_request.purpose == 'space_admin':
         payload['space_admin'] = True
     if 'profile' in grant.scopes:
@@ -165,7 +175,9 @@ def require_grant_identity(grant, user):
     delegated_scopes = set(grant.scopes) - LEGACY_SCOPES
     if delegated_scopes:
         revision = approved(grant.client_id)
-        if not revision or not delegated_scopes <= available_scopes() or not delegated_scopes <= set(revision.scopes) or not grant.target_space_id or not grant.authorization_request_id:
+        if (not revision or not delegated_scopes <= available_scopes()
+                or not delegated_scopes <= set(revision.scopes) or not grant.target_space_id
+                or (not grant.authorization_request_id and delegated_scopes != {FRIENDS_READ_SCOPE})):
             raise OAuthError('invalid_token', 'Delegation is no longer approved')
         require_delegation_context(delegated_scopes, grant.authorization_request)
     if grant.target_space_id and grant.target_space_id != user.space_id:

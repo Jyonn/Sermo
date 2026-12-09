@@ -21,6 +21,24 @@
 
 ## HTTP 协议（消费端可据此开发）
 
+### 单独读取好友列表
+
+应用可在 OAuth 应用权限中申请 `contacts.friends.read`，获批后通过原登录入口
+`https://api.sermo.jyonn.space/oauth/start` 发起授权。按需请求 `contacts.friends.read`
+或与 `profile` 等已获批的登录权限组合，使用标准授权码与 PKCE S256。用户在授权时选定账号，
+OAuth 令牌绑定该账号的当前空间。已经使用固定空间请求的应用，也可以在请求中包含此权限。
+现有的登录授权或 `contacts.read` 不会自动授予这项权限。
+
+| 方法及路径 | 认证 | 成功响应 |
+| --- | --- | --- |
+| `GET /users/oauth/contacts/friends` | `Authorization: Bearer <OAuth access token>` 和 `X-OAuth-Client-ID: <client_id>` | `{"space_id": 42, "friends": [{"user_id": 21, "name": "林舟", "sub": "sermo:42:21"}]}` |
+
+由应用服务端使用用户授权获得的 OAuth 令牌调用。列表只包含该账号在授权空间里当前已接受、
+未删除的好友，空列表返回 `friends: []`。好友 `sub` 与 Frienden `userinfo` 的账号标识格式一致。
+用户撤销授权、权限被收回或令牌到期后，应用需重新取得授权。
+
+### 聊天与通讯完整权限
+
 前缀 `/users/oauth/`；BFF 请求头为 `Authorization: Bearer <opaque access token>` 和 `X-OAuth-Client-ID: supervision-web`。不能换成普通 JWT 或把普通 JWT 交给第三方。所有写请求用 JSON，未知/缺失字段被拒绝。
 
 | 方法 / 路径 | scope | 请求与结果 |

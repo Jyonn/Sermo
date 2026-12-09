@@ -7,6 +7,7 @@ from django.conf import settings
 
 
 LEGACY_SCOPES = frozenset({'profile', 'email', 'phone', 'vip'})
+FRIENDS_READ_SCOPE = 'contacts.friends.read'
 DOMAINS = ('chat', 'square', 'submission', 'contacts', 'personal')
 ACTIONS = ('read', 'write', 'modify')
 UNSUPPORTED_SCOPES = frozenset({'square.modify', 'personal.write'})
@@ -14,7 +15,7 @@ IMPLEMENTED_SCOPES = frozenset({
     'chat.read', 'chat.write', 'chat.modify',
     'square.read', 'square.write',
     'submission.read', 'submission.write', 'submission.modify',
-    'contacts.read', 'contacts.write', 'contacts.modify',
+    'contacts.read', 'contacts.write', 'contacts.modify', FRIENDS_READ_SCOPE,
     'personal.read', 'personal.modify',
 })
 COLLABORATION_SCOPES = frozenset(scope for scope in IMPLEMENTED_SCOPES if scope.split('.')[0] in ('chat','contacts'))
@@ -32,12 +33,15 @@ def available_scopes():
 def catalog():
     rows = [dict(scope=scope, domain='personal', action='read', status='legacy', available=True)
             for scope in ('profile', 'email', 'phone', 'vip')]
+    available = available_scopes()
     for domain in DOMAINS:
         for action in ACTIONS:
             scope = f'{domain}.{action}'
             status = 'implemented' if scope in IMPLEMENTED_SCOPES else 'unsupported' if scope in UNSUPPORTED_SCOPES else 'planned'
             rows.append(dict(scope=scope, domain=domain, action=action, status=status,
-                             available=scope in available_scopes()))
+                             available=scope in available))
+    rows.append(dict(scope=FRIENDS_READ_SCOPE, domain='contacts', action='read',
+                     status='implemented', available=FRIENDS_READ_SCOPE in available))
     return rows
 
 

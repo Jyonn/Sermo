@@ -6,6 +6,7 @@ from django.http import JsonResponse
 from smartdjango import Error
 
 from User.oauth import OAuthError, grant_for_token
+from User.oauth_scopes import FRIENDS_READ_SCOPE
 from User.oauth_views import _bearer, _error
 
 
@@ -15,7 +16,10 @@ def require_scope(scope):
         def wrapped(self, request, *args, **kwargs):
             try:
                 grant = grant_for_token(_bearer(request))
-                if not grant.target_space_id or not grant.authorization_request_id or grant.authorization_request.purpose not in ('join','space_admin'):
+                flow = grant.authorization_request
+                if not grant.target_space_id or (flow is None and scope != FRIENDS_READ_SCOPE):
+                    raise OAuthError('invalid_token', 'Space-bound user consent required')
+                if flow is not None and flow.purpose not in ('join', 'space_admin'):
                     raise OAuthError('invalid_token', 'Space-bound user consent required')
                 if request.headers.get('X-OAuth-Client-ID') != grant.client_id:
                     raise OAuthError('invalid_token', 'Client does not match this delegation')
