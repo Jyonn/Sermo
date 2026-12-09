@@ -20,8 +20,9 @@ from User.oauth_avatar import OAuthAvatarView
 from User.oauth_views import OAuthRequestsView, OAuthRequestCancelView
 from User.oauth_chat import OAuthChatsView, OAuthChatMessagesView, OAuthChatEventsView, OAuthChatPreferenceView
 from User.oauth_actions import (OAuthSquareView, OAuthSquareCommentsView, OAuthContactsView,
-    OAuthFriendsView, OAuthContactResponseView, OAuthSubmissionsView, OAuthSubmissionMessagesView,
+    OAuthContactResponseView, OAuthSubmissionsView, OAuthSubmissionMessagesView,
     OAuthSubmissionSubmitView, OAuthSubmissionReviewView, OAuthPersonalView)
+from User.oauth_friend_bindings import OAuthFriendsView, OAuthFriendBindingView, OAuthFriendBindingDisconnectView
 from User.oauth_collaboration import (OAuthDirectChatView, OAuthGroupCreateView, OAuthChatDetailView,
     OAuthGroupManageView, OAuthGroupInvitationsView, OAuthGroupInvitationResponseView,
     OAuthChatReadView, OAuthContactSearchView, OAuthChatCapabilitiesView)
@@ -128,6 +129,8 @@ urlpatterns = [
     path('oauth/chat/chats/<int:chat_id>/read', OAuthChatReadView.as_view()),
     path('oauth/contacts/search', OAuthContactSearchView.as_view()),
     path('oauth/contacts/friends', OAuthFriendsView.as_view(), name='oauth contacts friends'),
+    path('oauth/contacts/friends/binding', OAuthFriendBindingView.as_view(), name='oauth friend binding'),
+    path('oauth/contacts/friends/binding/disconnect', OAuthFriendBindingDisconnectView.as_view()),
     path('oauth/square/statements', OAuthSquareView.as_view()),
     path('oauth/square/statements/<int:statement_id>/comments', OAuthSquareCommentsView.as_view()),
     path('oauth/contacts', OAuthContactsView.as_view()),

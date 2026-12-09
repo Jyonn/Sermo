@@ -21,21 +21,31 @@
 
 ## HTTP 协议（消费端可据此开发）
 
-### 单独读取好友列表
+### 查找同一应用中的好友
 
-应用可在 OAuth 应用权限中申请 `contacts.friends.read`，获批后通过原登录入口
-`https://api.sermo.jyonn.space/oauth/start` 发起授权。按需请求 `contacts.friends.read`
-或与 `profile` 等已获批的登录权限组合，使用标准授权码与 PKCE S256。用户在授权时选定账号，
-OAuth 令牌绑定该账号的当前空间。已经使用固定空间请求的应用，也可以在请求中包含此权限。
-现有的登录授权或 `contacts.read` 不会自动授予这项权限。
+应用在 OAuth 开发者后台申请 `contacts.friends.read`（读取同应用好友）和
+`contacts.friends.link`（确认绑定并允许好友发现）。获批后，通过原登录入口
+`https://api.sermo.jyonn.space/oauth/start` 请求用户同意。两项权限可与 `profile` 等已获批的
+登录权限组合，使用授权码与 PKCE S256，并绑定用户选定的 Frienden 账号及空间。
 
-| 方法及路径 | 认证 | 成功响应 |
+以下接口由应用服务端调用。每个请求都须提供 `X-OAuth-Client-ID: <client_id>` 和
+`Authorization: Bearer <token>`。
+
+| 方法及路径 | 使用的令牌 | 成功响应 |
 | --- | --- | --- |
-| `GET /users/oauth/contacts/friends` | `Authorization: Bearer <OAuth access token>` 和 `X-OAuth-Client-ID: <client_id>` | `{"space_id": 42, "friends": [{"user_id": 21, "name": "林舟", "sub": "sermo:42:21"}]}` |
+| `POST /users/oauth/contacts/friends/binding` | 含 `contacts.friends.link` 的 OAuth access token | `{"disconnect_token":"…"}` |
+| `GET /users/oauth/contacts/friends` | 含 `contacts.friends.read` 的 OAuth access token | `{"space_id":42,"friends":[{"user_id":21,"name":"林舟","sub":"sermo:42:21"}]}` |
+| `POST /users/oauth/contacts/friends/binding/disconnect` | 确认绑定返回的 disconnect token | `{"disconnected":true}` |
 
-由应用服务端使用用户授权获得的 OAuth 令牌调用。列表只包含该账号在授权空间里当前已接受、
-未删除的好友，空列表返回 `friends: []`。好友 `sub` 与 Frienden `userinfo` 的账号标识格式一致。
-用户撤销授权、权限被收回或令牌到期后，应用需重新取得授权。
+1. 应用确认本地账号已绑定 Frienden 后调用绑定确认，并随绑定一起保存 `disconnect_token`。
+   重试确认可取得同一断开令牌。已有本地绑定可在用户补充授权后确认。
+2. 当前账号已确认绑定后可读取名单。只有同一空间中仍是好友、并且也已确认绑定同一
+   `client_id` 的账号会出现。好友 `sub` 与 Frienden `userinfo` 的格式一致。
+3. 应用解绑或注销账号时，使用随绑定保存的令牌同步解绑。OAuth access token 到期后仍可同步解绑。
+   解绑可安全重试，重新绑定须取得解绑后签发的新授权。确认绑定使用的 OAuth 授权一旦撤销，
+   对应账号也会从名单移除。
+
+历史 OAuth 登录记录不代表绑定。仅申请读取权限的已有令牌不能确认绑定或开启好友发现。
 
 ### 聊天与通讯完整权限
 

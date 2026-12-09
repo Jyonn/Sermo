@@ -10,10 +10,9 @@ from Message.models import Message, MessageTypeChoice
 from Message.validators import MessageValidator
 from Square.models import Statement, StatementComment
 from User.models import User, NotificationEvent, NotificationEventTypeChoice
-from User.oauth import OAuthError, oauth_subject
+from User.oauth import OAuthError
 from User.oauth_chat import integer, serialize_message
 from User.oauth_delegation import require_scope
-from User.oauth_scopes import FRIENDS_READ_SCOPE
 from User.oauth_views import _payload
 from utils.content_safety import ContentSafetyScene, check_user_text
 
@@ -127,18 +126,6 @@ class OAuthContactsView(View):
         with transaction.atomic():
             item = Friendship.create(request.user, peer(request,body), source=Friendship.SOURCE_DIRECT)
         return dict(request=relation_payload(item,request.user))
-
-
-class OAuthFriendsView(View):
-    @require_scope(FRIENDS_READ_SCOPE)
-    def get(self, request):
-        space_id = request.oauth_grant.target_space_id
-        friends = [
-            dict(**account(user), sub=oauth_subject(user))
-            for user, _ in Friendship.friend_relations_of(request.user)
-            if user.space_id == space_id
-        ]
-        return dict(space_id=space_id, friends=friends)
 
 
 class OAuthContactResponseView(View):

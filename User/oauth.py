@@ -13,7 +13,7 @@ from django.utils import timezone
 from User.models import OAuthGrant, User
 from User.oauth_eligibility import eligibility
 from User.oauth_registry import DELEGATED_SCOPES, approved
-from User.oauth_scopes import LEGACY_SCOPES, COLLABORATION_SCOPES, FRIENDS_READ_SCOPE, available_scopes
+from User.oauth_scopes import LEGACY_SCOPES, COLLABORATION_SCOPES, SIGN_IN_DELEGATED_SCOPES, available_scopes
 
 
 CODE_LIFETIME = timedelta(minutes=5)
@@ -59,7 +59,7 @@ def require_delegation_context(scopes, flow, *, metadata=False):
     delegated = set(scopes) & DELEGATED_SCOPES
     if not delegated:
         return
-    if flow is None and delegated == {FRIENDS_READ_SCOPE}:
+    if flow is None and delegated <= SIGN_IN_DELEGATED_SCOPES:
         return
     if flow is None or flow.purpose not in ('join','space_admin'):
         raise OAuthError('invalid_scope', 'A space-bound authorization request is required')
@@ -86,7 +86,7 @@ def authorize(user, *, client_id, redirect_uri, scope, state, code_challenge, co
             if not type(flow).objects.filter(pk=flow.pk, used_at__isnull=True, cancelled_at__isnull=True).update(used_at=timezone.now()):
                 raise OAuthError('invalid_request', 'Authorization request already used')
             target_space_id = flow.space_id
-        elif FRIENDS_READ_SCOPE in scopes:
+        elif SIGN_IN_DELEGATED_SCOPES.intersection(scopes):
             target_space_id = current_user.space_id
         OAuthGrant.objects.create(
             target_space_id=target_space_id, authorization_request=flow,
@@ -177,7 +177,7 @@ def require_grant_identity(grant, user):
         revision = approved(grant.client_id)
         if (not revision or not delegated_scopes <= available_scopes()
                 or not delegated_scopes <= set(revision.scopes) or not grant.target_space_id
-                or (not grant.authorization_request_id and delegated_scopes != {FRIENDS_READ_SCOPE})):
+                or (not grant.authorization_request_id and not delegated_scopes <= SIGN_IN_DELEGATED_SCOPES)):
             raise OAuthError('invalid_token', 'Delegation is no longer approved')
         require_delegation_context(delegated_scopes, grant.authorization_request)
     if grant.target_space_id and grant.target_space_id != user.space_id:

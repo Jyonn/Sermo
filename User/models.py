@@ -9,6 +9,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 from urllib.parse import urlparse
+from uuid import uuid4
 
 from notificator import NotificatorAPIError
 from django.core.exceptions import ValidationError
@@ -4348,6 +4349,17 @@ class OAuthGrant(models.Model):
     access_expires_at = models.DateTimeField(null=True, blank=True)
     revoked_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+
+
+class OAuthFriendBinding(models.Model):
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='+')
+    client_id = models.CharField(max_length=80)
+    grant = models.OneToOneField(OAuthGrant, on_delete=models.CASCADE, related_name='+')
+    disconnect_key = models.UUIDField(default=uuid4, unique=True, editable=False)
+    disconnected_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['client_id', 'user'], name='uq_oauth_friend_binding_client_user')]
 
 
 class OAuthAuthorizationRequest(models.Model):

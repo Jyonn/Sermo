@@ -8,6 +8,8 @@ from django.conf import settings
 
 LEGACY_SCOPES = frozenset({'profile', 'email', 'phone', 'vip'})
 FRIENDS_READ_SCOPE = 'contacts.friends.read'
+FRIENDS_LINK_SCOPE = 'contacts.friends.link'
+SIGN_IN_DELEGATED_SCOPES = frozenset({FRIENDS_READ_SCOPE, FRIENDS_LINK_SCOPE})
 DOMAINS = ('chat', 'square', 'submission', 'contacts', 'personal')
 ACTIONS = ('read', 'write', 'modify')
 UNSUPPORTED_SCOPES = frozenset({'square.modify', 'personal.write'})
@@ -15,7 +17,7 @@ IMPLEMENTED_SCOPES = frozenset({
     'chat.read', 'chat.write', 'chat.modify',
     'square.read', 'square.write',
     'submission.read', 'submission.write', 'submission.modify',
-    'contacts.read', 'contacts.write', 'contacts.modify', FRIENDS_READ_SCOPE,
+    'contacts.read', 'contacts.write', 'contacts.modify', FRIENDS_READ_SCOPE, FRIENDS_LINK_SCOPE,
     'personal.read', 'personal.modify',
 })
 COLLABORATION_SCOPES = frozenset(scope for scope in IMPLEMENTED_SCOPES if scope.split('.')[0] in ('chat','contacts'))
@@ -42,6 +44,8 @@ def catalog():
                              available=scope in available))
     rows.append(dict(scope=FRIENDS_READ_SCOPE, domain='contacts', action='read',
                      status='implemented', available=FRIENDS_READ_SCOPE in available))
+    rows.append(dict(scope=FRIENDS_LINK_SCOPE, domain='contacts', action='write',
+                     status='implemented', available=FRIENDS_LINK_SCOPE in available))
     return rows
 
 

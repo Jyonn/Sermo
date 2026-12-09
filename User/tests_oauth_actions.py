@@ -1,3 +1,4 @@
+from datetime import timedelta
 from urllib.parse import parse_qs, urlparse
 from unittest.mock import patch
 
@@ -10,10 +11,10 @@ from Message.models import Message, MessageTypeChoice
 from Space.models import Space
 from Square.models import Statement, StatementComment, StatementVisibilityChoice, SquareMute
 from User.models import OAuthGrant, SquareCommentMode, User
-from User.oauth import OAuthError
+from User.oauth import OAuthError, authorize, exchange
 from User.oauth_requests import create
 from User.oauth_registry import DELEGATED_SCOPES, RegistryError, approved, configuration
-from User.oauth_scopes import FRIENDS_READ_SCOPE, available_scopes, catalog, permission_groups
+from User.oauth_scopes import FRIENDS_LINK_SCOPE, FRIENDS_READ_SCOPE, available_scopes, catalog, permission_groups
 from User import tests_oauth as base
 from User import tests_oauth_chat as chat_fixture
 from utils.auth import get_login_token
@@ -47,9 +48,9 @@ class FiveDomainTests(TestCase):
     def test_catalog_is_five_domains_and_rejects_unimplemented_or_excluded_permissions(self):
         rows=catalog()
         delegated=[row for row in rows if '.' in row['scope']]
-        self.assertEqual(len(delegated),16)
+        self.assertEqual(len(delegated),17)
         self.assertEqual({row['domain'] for row in delegated},{'chat','square','submission','contacts','personal'})
-        self.assertEqual(len([row for row in delegated if row['available']]),14)
+        self.assertEqual(len([row for row in delegated if row['available']]),15)
         for scope in ('square.modify','personal.write','plugins.read','security.modify','notifications.read','chat.events','chat.send'):
             with self.assertRaises(OAuthError): self.token(scope)
         revision=approved('stillfolio')
@@ -98,14 +99,25 @@ class FiveDomainTests(TestCase):
         old_grant.refresh_from_db()
         self.assertEqual(old_grant.scopes,['profile'])
 
-    def test_friend_list_with_regular_sign_in_and_explicit_consent(self):
+    def issue_friend_link_token(self, user, client_id='stillfolio'):
+        User.objects.filter(pk=user.pk).update(
+            email=f'link-{user.pk}@example.test', email_verified_at=timezone.now(),
+            phone=f'+86138{user.pk:08d}', phone_verified_at=timezone.now(),
+        )
+        callback = approved(client_id).redirect_uris[0]
+        url = authorize(user, client_id=client_id, redirect_uri=callback, scope=FRIENDS_LINK_SCOPE,
+                        state='p' * 32, code_challenge=self.challenge, code_challenge_method='S256', response_type='code')
+        code = parse_qs(urlparse(url).query)['code'][0]
+        return exchange(client_id=client_id, redirect_uri=callback, code=code, code_verifier=self.verifier)['access_token']
+
+    def test_friend_list_matches_only_current_bindings_to_the_requesting_app(self):
         callback = approved('stillfolio').redirect_uris[0]
-        params = dict(client_id='stillfolio', redirect_uri=callback, scope=f'profile {FRIENDS_READ_SCOPE}',
+        params = dict(client_id='stillfolio', redirect_uri=callback, scope=f'profile {FRIENDS_READ_SCOPE} {FRIENDS_LINK_SCOPE}',
                       state='s' * 32, code_challenge=self.challenge, code_challenge_method='S256',
                       response_type='code')
         metadata = self.client.get('/users/oauth/metadata', params)
         self.assertEqual(metadata.status_code, 200, metadata.content)
-        self.assertIn({'key': 'contacts', 'scopes': [FRIENDS_READ_SCOPE]}, metadata.json()['permission_groups'])
+        self.assertIn({'key': 'contacts', 'scopes': [FRIENDS_READ_SCOPE, FRIENDS_LINK_SCOPE]}, metadata.json()['permission_groups'])
         start = self.client.get('/oauth/start', {**params, 'mode': 'auto'})
         self.assertEqual(start.status_code, 302)
         self.assertEqual(parse_qs(urlparse(start['Location']).query)['scope'], [params['scope']])
@@ -115,28 +127,47 @@ class FiveDomainTests(TestCase):
                                          HTTP_AUTHORIZATION='Bearer ' + get_login_token(self.user)['auth'])
         self.assertEqual(authorization.status_code, 200, authorization.content)
         code = parse_qs(urlparse(authorization.json()['redirect_uri']).query)['code'][0]
-        exchange = self.client.post('/users/oauth/token', dict(
+        token_response = self.client.post('/users/oauth/token', dict(
             grant_type='authorization_code', client_id='stillfolio', redirect_uri=callback,
             code=code, code_verifier=self.verifier), content_type='application/json')
-        self.assertEqual(exchange.status_code, 200, exchange.content)
-        self.assertEqual(set(exchange.json()['scope'].split()), {'profile', FRIENDS_READ_SCOPE})
+        self.assertEqual(token_response.status_code, 200, token_response.content)
+        self.assertEqual(set(token_response.json()['scope'].split()), {'profile', FRIENDS_READ_SCOPE, FRIENDS_LINK_SCOPE})
         grant = OAuthGrant.objects.get()
         self.assertEqual(grant.target_space_id, self.space.id)
         self.assertIsNone(grant.authorization_request_id)
-        headers = self.headers(exchange.json()['access_token'])
+        headers = self.headers(token_response.json()['access_token'])
         endpoint = '/users/oauth/contacts/friends'
+        link_endpoint = endpoint + '/binding'
+        disconnect_endpoint = link_endpoint + '/disconnect'
 
         Friendship.objects.filter(space=self.space, is_system_locked=True).delete()
+        self.assertEqual(self.client.get(endpoint, **headers).status_code, 403)
+        self.assertEqual(self.client.post(link_endpoint, **headers).status_code, 200)
         self.assertEqual(self.client.get(endpoint, **headers).json(), {'space_id': self.space.id, 'friends': []})
         friend = self.peer
         pending = User.create(self.space, 'Pending')
         deleted = User.create(self.space, 'Deleted')
+        stranger = User.create(self.space, 'Stranger')
         another_space = Space.objects.create(name='Other space', slug='other-friend-list', email='other@example.test')
         outsider = User.create(another_space, 'Outsider')
         for account, status in ((friend, FriendshipStatusChoice.ACCEPTED), (pending, FriendshipStatusChoice.PENDING),
                                 (deleted, FriendshipStatusChoice.ACCEPTED), (outsider, FriendshipStatusChoice.ACCEPTED)):
             Friendship.objects.create(space=self.space, user_low=self.user, user_high=account, status=status)
+        for account in (pending, deleted, stranger, outsider):
+            account_headers = self.headers(self.issue_friend_link_token(account))
+            self.assertEqual(self.client.post(link_endpoint, **account_headers).status_code, 200)
         User.objects.filter(pk=deleted.pk).update(is_deleted=True)
+
+        other_app = approved('chronelle')
+        other_app.scopes = [*other_app.scopes, FRIENDS_LINK_SCOPE]
+        other_app.save(update_fields=['scopes'])
+        other_app_headers = {**self.headers(self.issue_friend_link_token(friend, 'chronelle')), 'HTTP_X_OAUTH_CLIENT_ID': 'chronelle'}
+        self.assertEqual(self.client.post(link_endpoint, **other_app_headers).status_code, 200)
+        friend_headers = self.headers(self.issue_friend_link_token(friend))
+        self.assertEqual(self.client.get(endpoint, **headers).json()['friends'], [])
+        confirmation = self.client.post(link_endpoint, **friend_headers)
+        self.assertEqual(confirmation.status_code, 200, confirmation.content)
+        self.assertEqual(self.client.post(link_endpoint, **friend_headers).json(), confirmation.json())
 
         result = self.client.get(endpoint, {'user_id': self.official.id, 'space_id': another_space.id}, **headers)
         self.assertEqual(result.status_code, 200, result.content)
@@ -147,9 +178,25 @@ class FiveDomainTests(TestCase):
         self.assertEqual(self.client.get(endpoint, **{**headers, 'HTTP_X_OAUTH_CLIENT_ID': 'chronelle'}).status_code, 401)
         self.assertEqual(self.client.get('/users/oauth/contacts', **headers).status_code, 401)
         self.assertEqual(self.client.get(endpoint, **self.headers(self.token('contacts.read'))).status_code, 403)
+        self.assertEqual(self.client.get(endpoint, **friend_headers).status_code, 403)
 
+        disconnect_headers = self.headers(confirmation.json()['disconnect_token'])
+        self.assertEqual(self.client.post(disconnect_endpoint, **{**disconnect_headers, 'HTTP_X_OAUTH_CLIENT_ID': 'chronelle'}).status_code, 401)
+        self.assertEqual(self.client.post(disconnect_endpoint, **disconnect_headers).status_code, 200)
+        self.assertEqual(self.client.post(disconnect_endpoint, **disconnect_headers).status_code, 200)
+        self.assertEqual(self.client.get(endpoint, **headers).json()['friends'], [])
+        self.assertEqual(self.client.post(link_endpoint, **friend_headers).status_code, 403)
+
+        newer_headers = self.headers(self.issue_friend_link_token(friend))
+        confirmation = self.client.post(link_endpoint, **newer_headers)
+        self.assertEqual(confirmation.status_code, 200)
+        self.assertNotEqual(confirmation.json()['disconnect_token'], disconnect_headers['HTTP_AUTHORIZATION'].removeprefix('Bearer '))
+        self.assertEqual(self.client.post(disconnect_endpoint, **disconnect_headers).status_code, 200)
+        OAuthGrant.objects.filter(user=friend).update(access_expires_at=timezone.now() - timedelta(seconds=1))
+        self.assertEqual(self.client.get(endpoint, **headers).json()['friends'], result.json()['friends'])
         Friendship.objects.filter(user_low=self.user, user_high=friend).update(status=FriendshipStatusChoice.DELETED)
         self.assertEqual(self.client.get(endpoint, **headers).json()['friends'], [])
+        self.assertEqual(self.client.post(disconnect_endpoint, **self.headers(confirmation.json()['disconnect_token'])).status_code, 200)
         User.objects.filter(pk=self.user.pk).update(space=another_space)
         self.assertEqual(self.client.get(endpoint, **headers).json()['error'], 'invalid_grant')
 
@@ -169,7 +216,8 @@ class FiveDomainTests(TestCase):
 
         token = self.token(FRIENDS_READ_SCOPE)
         headers = self.headers(token)
-        self.assertEqual(self.client.get(endpoint, **headers).status_code, 200)
+        self.assertEqual(self.client.get(endpoint, **headers).status_code, 403)
+        self.assertEqual(self.client.post(endpoint + '/binding', **headers).status_code, 403)
         self.assertEqual(self.client.get('/users/oauth/contacts', **headers).status_code, 403)
         revision = approved('stillfolio')
         revision.scopes = [scope for scope in revision.scopes if scope != FRIENDS_READ_SCOPE]
