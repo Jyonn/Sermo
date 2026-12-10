@@ -72,6 +72,7 @@ from User.params import (
     WeChatMiniProgramOnboardingParams,
 )
 from User.validators import UserErrors
+from User.chat_date_magic import chat_date_magic_windows
 from Space.models import Space
 from User.qq_identity import claim_qq_identity
 
@@ -168,6 +169,8 @@ class HeartbeatView(View):
     @auth.require_user
     def get(self, request: Request):
         request.user.heartbeat()
+        if request.GET.get('chat_date_magic') == '1':
+            return dict(chat_date_magic=chat_date_magic_windows(request.user))
         return OK
 
     post = get

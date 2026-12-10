@@ -18,6 +18,7 @@ from Message.flash_images import private_response, read_photo
 from Message.models import FlashImage, Message, MessageTypeChoice
 from PlatformAdmin import admin_credentials as credentials
 from PlatformAdmin.models import (
+    ChatDateMagicGrant,
     PlatformAdminEmailCode,
     PlatformAdminEmailReviewRecord,
     PlatformAdminEmailReviewState,
@@ -26,6 +27,7 @@ from PlatformAdmin.models import (
 )
 from PlatformAdmin.validators import PlatformAdminErrors
 from Space.models import Space, SpaceFeatureGrant, SpaceFeatureKeyChoice
+from User.chat_date_magic import chat_date_magic_today
 from User.models import (
     NotificationDelivery,
     NotificationDeliveryStatusChoice,
@@ -309,6 +311,32 @@ class MemberListView(View):
             item['notifications_enabled'] = NotificationPreference.objects.filter(user=user, enabled=True).count()
             payload.append(item)
         return payload
+
+
+class ChatDateMagicGrantView(View):
+    @auth.require_platform_admin
+    def post(self, request, space_id, user_id):
+        value = _value(_body(request), 'date')
+        try:
+            date = datetime.date.fromisoformat(value)
+        except (TypeError, ValueError):
+            raise PlatformAdminErrors.CHAT_DATE_MAGIC_DATE_INVALID
+        if date.isoformat() != value or not chat_date_magic_today() <= date < datetime.date.max:
+            raise PlatformAdminErrors.CHAT_DATE_MAGIC_DATE_INVALID
+
+        with transaction.atomic():
+            member = User.objects.filter(
+                id=user_id, space_id=space_id, is_deleted=False,
+                account_kind=UserAccountKindChoice.MEMBER,
+            ).first()
+            if member is None:
+                raise PlatformAdminErrors.CHAT_DATE_MAGIC_MEMBER_NOT_FOUND
+            _, created = ChatDateMagicGrant.objects.get_or_create(user=member, space_id=space_id, date=date)
+            if created:
+                _audit(request, 'member.chat_date_magic_granted', 'user', member.id,
+                       f'授予 {member.name} 回到过去魔法',
+                       metadata={'space_id': space_id, 'date': value, 'admin_email': request.platform_admin_email})
+        return {'date': value, 'created': created}
 
 
 class FounderMedalView(View):

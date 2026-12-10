@@ -91,6 +91,17 @@ class PlatformAuditLog(models.Model):
         ordering = ['-id']
 
 
+class ChatDateMagicGrant(models.Model):
+    user = models.ForeignKey('User.User', on_delete=models.CASCADE, related_name='chat_date_magic_grants')
+    space = models.ForeignKey('Space.Space', on_delete=models.CASCADE)
+    date = models.DateField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['user', 'space', 'date'], name='unique_chat_date_magic_grant'),
+        ]
+
+
 class ClientDebugReport(models.Model):
     user = models.ForeignKey('User.User', on_delete=models.CASCADE, related_name='debug_reports')
     report = models.JSONField()

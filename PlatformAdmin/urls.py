@@ -7,6 +7,7 @@ from PlatformAdmin.debug_reports import DebugReportDetailView, DebugReportListVi
 from PlatformAdmin.activities import PlatformActivityView
 
 from PlatformAdmin.views import (
+    ChatDateMagicGrantView,
     FounderMedalView,
     AuditLogView, ChatFlashImageView, ChatListView, ChatMessageView, DashboardView, EmailCodeView, EmailDeliveryListView,
     EmailReviewDetailView, EmailReviewView,
@@ -36,6 +37,7 @@ urlpatterns = [
     path('dashboard', DashboardView.as_view()),
     path('spaces', SpaceListView.as_view()),
     path('spaces/<int:space_id>/members', MemberListView.as_view()),
+    path('spaces/<int:space_id>/members/<int:user_id>/chat-date-magic', ChatDateMagicGrantView.as_view()),
     path('spaces/<int:space_id>/features/<str:feature_key>', SpaceFeatureGrantView.as_view()),
     path('members/<int:user_id>/chats', ChatListView.as_view()),
     path('members/<int:user_id>/founder-medal', FounderMedalView.as_view()),

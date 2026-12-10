@@ -5,6 +5,8 @@ from smartdjango import Code, Error
 @Error.register
 class PlatformAdminErrors:
     MEDAL_YEAR_INVALID = Error(_('Award year must be between 2026 and the current year'), code=Code.BadRequest)
+    CHAT_DATE_MAGIC_DATE_INVALID = Error(_('Choose today or a future date'), code=Code.BadRequest)
+    CHAT_DATE_MAGIC_MEMBER_NOT_FOUND = Error(_('Member does not belong to this space'), code=Code.NotFound)
     ACCESS_DENIED = Error(_('Platform administrator access denied'), code=Code.Forbidden)
     DEBUG_REPORT_VERIFICATION_REQUIRED = Error(_('Account verification is required to use developer tools'), code=Code.Forbidden)
     DEBUG_REPORT_INVALID = Error(_('Invalid diagnostic report'), code=Code.BadRequest)
