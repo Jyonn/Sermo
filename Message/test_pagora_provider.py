@@ -13,6 +13,8 @@ from utils.auth import get_login_token
 
 BOOK = 'c4fa217a-f4b1-4b5e-a749-8473b2fe7c43'
 EXCERPT = '85c821cc-1593-44aa-80ea-1f6a67a2374d'
+BOOK_SHARE = '124427f7-2f58-41a9-856e-366c4ea4f813'
+MIRROR = 'https://pagora.6-79.cn'
 BOOK_URL = f'{pagora.WEB_ORIGIN}/?book={BOOK}'
 EXCERPT_URL = f'{pagora.WEB_ORIGIN}/?excerpt={EXCERPT}'
 
@@ -25,12 +27,33 @@ def upstream(get, status, data=None):
 
 class PagoraProviderTests(SimpleTestCase):
     def test_share_origin_and_excerpt_priority(self):
-        self.assertEqual(pagora.share_reference(f'{BOOK_URL}&excerpt={EXCERPT.upper()}'), ('excerpt', EXCERPT))
+        reference = pagora.share_reference(f'{BOOK_URL}&excerpt={EXCERPT.upper()}')
+        self.assertEqual((reference.kind, reference.identity), ('excerpt', EXCERPT))
         self.assertIsNone(pagora.share_reference(f'{BOOK_URL}&excerpt='))
         for url in (BOOK_URL.replace('https:', 'http:'), BOOK_URL.replace('.space', '.space.example'),
                     BOOK_URL.replace('/?', '/read?'), BOOK_URL.replace('/?', ':8443/?'),
-                    BOOK_URL.replace('https://', 'https://user@'), f'{pagora.WEB_ORIGIN}/?book=invalid'):
+                    BOOK_URL.replace('https://', 'https://user@'), f'{pagora.WEB_ORIGIN}/?book=invalid',
+                    f'{MIRROR}.example/?book={BOOK}', f'{MIRROR}/?book={BOOK}&share='):
             self.assertIsNone(pagora.share_reference(url))
+
+    def test_mirror_reference_keeps_destination_and_canonical_preview_identity(self):
+        for path, provider in ((f'/?book={BOOK}', 'book'), (f'/?excerpt={EXCERPT}', 'excerpt'),
+                               (f'/?book={BOOK}&share={BOOK_SHARE}', 'book')):
+            data = pagora.preview(MIRROR + path + '&source=feed')
+            self.assertEqual(data['url'], MIRROR + path)
+            self.assertEqual(data['provider_data'], {
+                'provider': f'pagora_{provider}', 'canonical_url': pagora.WEB_ORIGIN + path,
+            })
+
+    @patch('Message.providers.pagora.requests.get')
+    def test_book_share_id_uses_share_endpoint_and_respects_revocation(self, get):
+        url = f'{MIRROR}/?book={BOOK}&share={BOOK_SHARE}'
+        upstream(get, 200, {'book': {'id': BOOK, 'title': '测试书名'}})
+        self.assertEqual(pagora.read(url)['title'], '测试书名')
+        self.assertEqual(get.call_args.args[0], f'{pagora.API_ORIGIN}/api/books/{BOOK}/shares/{BOOK_SHARE}/')
+        upstream(get, 404)
+        self.assertEqual(pagora.read(url), {'status': 'gone'})
+        self.assertEqual(get.call_count, 2)
 
     @patch('Message.providers.pagora.requests.get')
     def test_reads_allowlisted_book_fields_from_fixed_api(self, get):
@@ -70,6 +93,11 @@ class PagoraPreviewTests(TestCase):
         self.assertEqual(preview.jsonl()['status'], 'ready')
         self.assertEqual(preview.provider_data, {'provider': 'pagora_excerpt', 'canonical_url': EXCERPT_URL})
         self.assertEqual(LinkPreview.fetch_preview_data(EXCERPT_URL)['description'], '')
+        mirror_url = f'{MIRROR}/?excerpt={EXCERPT}'
+        mirror = LinkPreview.queue_for_text(f'看这一段 {mirror_url}')
+        self.assertEqual(mirror.jsonl()['url'], mirror_url)
+        self.assertEqual(mirror.jsonl()['status'], 'ready')
+        self.assertEqual(mirror.provider_data, preview.provider_data)
         get.assert_not_called()
 
     @patch('Message.providers.pagora.requests.get', side_effect=Timeout)

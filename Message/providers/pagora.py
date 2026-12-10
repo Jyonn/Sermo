@@ -2,16 +2,26 @@
 
 import json
 import re
+from dataclasses import dataclass
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 import requests
 
 
 WEB_ORIGIN = 'https://pagora.jyonn.space'
+WEB_ORIGINS = frozenset((WEB_ORIGIN, 'https://pagora.6-79.cn'))
 API_ORIGIN = 'https://api.pagora.jyonn.space'
 UUID_PATTERN = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.I | re.ASCII)
 COVER_PALETTES = ('sage', 'ochre', 'blue', 'rose', 'ink')
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class ShareReference:
+    origin: str
+    kind: str
+    identity: str
+    share_id: str | None
 
 
 def share_reference(value):
@@ -19,7 +29,8 @@ def share_reference(value):
         return None
     try:
         url = urlsplit(value)
-        if (url.scheme != 'https' or url.hostname != 'pagora.jyonn.space' or url.path not in ('', '/')
+        origin = f'{url.scheme}://{url.hostname}'
+        if (origin not in WEB_ORIGINS or url.path not in ('', '/')
                 or url.port not in (None, 443) or url.username is not None or url.password is not None):
             return None
         query = parse_qs(url.query, keep_blank_values=True, max_num_fields=64)
@@ -27,19 +38,22 @@ def share_reference(value):
         return None
     kind = 'excerpt' if 'excerpt' in query else 'book'
     identity = query.get(kind, [''])[0]
-    if UUID_PATTERN.fullmatch(identity):
-        return kind, identity.lower()
-    return None
+    share_id = query['share'][0] if kind == 'book' and 'share' in query else None
+    if not UUID_PATTERN.fullmatch(identity) or (share_id is not None and not UUID_PATTERN.fullmatch(share_id)):
+        return None
+    return ShareReference(origin, kind, identity.lower(), share_id.lower() if share_id else None)
 
 
 def preview(url):
     reference = share_reference(url)
     if reference is None:
         return None
-    kind, identity = reference
-    canonical_url = f'{WEB_ORIGIN}/?{kind}={identity}'
-    return dict(url=canonical_url, title='Pagora', description='', image_url='', favicon_url='', site_name='Pagora',
-                provider_data={'provider': f'pagora_{kind}', 'canonical_url': canonical_url})
+    query = {reference.kind: reference.identity}
+    if reference.share_id:
+        query['share'] = reference.share_id
+    path = '/?' + urlencode(query)
+    return dict(url=reference.origin + path, title='Pagora', description='', image_url='', favicon_url='', site_name='Pagora',
+                provider_data={'provider': f'pagora_{reference.kind}', 'canonical_url': WEB_ORIGIN + path})
 
 
 def _object(value):
@@ -79,8 +93,11 @@ def read(url):
     reference = share_reference(url)
     if reference is None:
         return {'status': 'error'}
-    kind, identity = reference
-    with requests.get(f'{API_ORIGIN}/api/{kind}s/{identity}/',
+    kind, identity = reference.kind, reference.identity
+    path = f'/api/{kind}s/{identity}/'
+    if reference.share_id:
+        path += f'shares/{reference.share_id}/'
+    with requests.get(API_ORIGIN + path,
                       headers={'Accept': 'application/json'}, timeout=(3, 5),
                       allow_redirects=False, stream=True) as response:
         if response.status_code in (404, 410):
