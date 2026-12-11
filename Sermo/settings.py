@@ -30,6 +30,7 @@ DEBUG = True
 PROJ_INIT = True
 OAUTH_SPACE_REQUESTS_ENABLED = os.environ.get('OAUTH_SPACE_REQUESTS_ENABLED') == '1'
 OAUTH_DELEGATED_ACTIONS_ENABLED = os.environ.get('OAUTH_DELEGATED_ACTIONS_ENABLED') == '1'
+FRIENDEN_PAGORA_FRIENDS_KEY = os.environ.get('FRIENDEN_PAGORA_FRIENDS_KEY', '')
 VOICE_CALLS_ENABLED = os.environ.get('VOICE_CALLS_ENABLED') == '1'
 # Local work never sends real call notifications unless explicitly enabled.
 VOICE_CALL_NOTIFICATIONS_ENABLED = os.environ.get('VOICE_CALL_NOTIFICATIONS_ENABLED') == '1'

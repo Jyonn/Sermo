@@ -13,7 +13,7 @@ from Square.models import Statement, StatementComment, StatementVisibilityChoice
 from User.models import OAuthGrant, SquareCommentMode, User
 from User.oauth import OAuthError, authorize, exchange
 from User.oauth_requests import create
-from User.oauth_registry import DELEGATED_SCOPES, RegistryError, approved, configuration
+from User.oauth_registry import DELEGATED_SCOPES, RegistryError, approved, configuration, mutate
 from User.oauth_scopes import FRIENDS_LINK_SCOPE, FRIENDS_READ_SCOPE, available_scopes, catalog, permission_groups
 from User import tests_oauth as base
 from User import tests_oauth_chat as chat_fixture
@@ -99,13 +99,13 @@ class FiveDomainTests(TestCase):
         old_grant.refresh_from_db()
         self.assertEqual(old_grant.scopes,['profile'])
 
-    def issue_friend_link_token(self, user, client_id='stillfolio'):
+    def issue_friend_link_token(self, user, client_id='stillfolio', scope=FRIENDS_LINK_SCOPE):
         User.objects.filter(pk=user.pk).update(
             email=f'link-{user.pk}@example.test', email_verified_at=timezone.now(),
             phone=f'+86138{user.pk:08d}', phone_verified_at=timezone.now(),
         )
         callback = approved(client_id).redirect_uris[0]
-        url = authorize(user, client_id=client_id, redirect_uri=callback, scope=FRIENDS_LINK_SCOPE,
+        url = authorize(user, client_id=client_id, redirect_uri=callback, scope=scope,
                         state='p' * 32, code_challenge=self.challenge, code_challenge_method='S256', response_type='code')
         code = parse_qs(urlparse(url).query)['code'][0]
         return exchange(client_id=client_id, redirect_uri=callback, code=code, code_verifier=self.verifier)['access_token']
@@ -222,6 +222,49 @@ class FiveDomainTests(TestCase):
         revision = approved('stillfolio')
         revision.scopes = [scope for scope in revision.scopes if scope != FRIENDS_READ_SCOPE]
         revision.save(update_fields=['scopes'])
+        self.assertEqual(self.client.get(endpoint, **headers).status_code, 401)
+
+    @override_settings(FRIENDEN_PAGORA_FRIENDS_KEY='fixture-reader-key')
+    def test_pagora_reads_existing_bindings_after_access_expiry_and_respects_revocation(self):
+        scopes = {FRIENDS_READ_SCOPE, FRIENDS_LINK_SCOPE}
+        mutate(actor='fixture', admin=True, data=dict(
+            action='create', client_id='pagora', name='Pagora',
+            redirect_uris=['https://pagora.example.test/callback'], scopes=sorted(scopes),
+        ))
+        endpoint = '/users/oauth/contacts/friends/binding'
+        Friendship.objects.create(space=self.space, user_low=self.user, user_high=self.peer,
+                                  status=FriendshipStatusChoice.ACCEPTED)
+
+        def pagora_headers(token):
+            return {**self.headers(token), 'HTTP_X_OAUTH_CLIENT_ID': 'pagora'}
+
+        def bind(user, scope):
+            token = self.issue_friend_link_token(user, 'pagora', scope)
+            grant = OAuthGrant.objects.filter(user=user, client_id='pagora').latest('pk')
+            response = self.client.post(endpoint, **pagora_headers(token))
+            self.assertEqual(response.status_code, 200, response.content)
+            return grant, response.json()['disconnect_token']
+
+        _, peer_token = bind(self.peer, FRIENDS_LINK_SCOPE)
+        _, reader_token = bind(self.user, FRIENDS_LINK_SCOPE)
+        headers = {**pagora_headers(reader_token), 'HTTP_X_FRIENDEN_BINDING_READER_KEY': 'fixture-reader-key'}
+        self.assertEqual(self.client.get(endpoint, **headers).status_code, 403)
+        grant, confirmed = bind(self.user, ' '.join(sorted(scopes)))
+        self.assertEqual(confirmed, reader_token)
+        OAuthGrant.objects.filter(pk=grant.pk).update(access_expires_at=timezone.now() - timedelta(days=1))
+
+        response = self.client.get(endpoint, {'user_id': self.official.id, 'space_id': 0}, **headers)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response['Cache-Control'], 'no-store')
+        self.assertEqual(response.json()['space_id'], self.space.pk)
+        self.assertEqual([friend['user_id'] for friend in response.json()['friends']], [self.peer.pk])
+        self.assertEqual(self.client.get(endpoint, **pagora_headers(reader_token)).status_code, 401)
+        self.assertEqual(self.client.get(endpoint, **{**headers, 'HTTP_X_OAUTH_CLIENT_ID': 'chronelle'}).status_code, 401)
+        self.assertEqual(self.client.get('/users/oauth/contacts', **headers).status_code, 401)
+
+        self.assertEqual(self.client.post(endpoint + '/disconnect', **pagora_headers(peer_token)).status_code, 200)
+        self.assertEqual(self.client.get(endpoint, **headers).json()['friends'], [])
+        OAuthGrant.objects.filter(pk=grant.pk).update(revoked_at=timezone.now())
         self.assertEqual(self.client.get(endpoint, **headers).status_code, 401)
 
     def test_personal_allowlist_language_and_atomic_style_update(self):
