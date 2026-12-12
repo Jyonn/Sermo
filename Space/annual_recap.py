@@ -1,8 +1,8 @@
 """Year-end activity statistics. Personal results never include message bodies."""
-from datetime import datetime, time
+from datetime import datetime, time, timezone as datetime_timezone
 from zoneinfo import ZoneInfo
 
-from django.db.models import Case, Count, TimeField, Value, When
+from django.db.models import Case, Count, DateTimeField, ExpressionWrapper, F, TimeField, Value, When
 from django.db.models.functions import Cast, TruncDate, TruncSecond
 from django.utils import timezone
 
@@ -59,6 +59,9 @@ def summarize(user, *, now=None, request=None):
     own_messages = space_messages.filter(
         user=user, chat__chat_members__user=user, chat__chat_members__status=ChatMemberStatusChoice.ACTIVE,
     )
+    # The report uses the fixed Shanghai offset over its 2026 interval.
+    # Shift UTC timestamps before truncating so MySQL needs no named timezone tables.
+    wall_clock = ExpressionWrapper(F('created_at') + START.utcoffset(), output_field=DateTimeField())
     conversation_totals = list(own_messages.order_by().values('chat_id').annotate(
         count=Count('id'),
     ).order_by('-count', 'chat_id'))
@@ -73,13 +76,13 @@ def summarize(user, *, now=None, request=None):
     # Rank times after midnight as part of the previous night. For equal
     # clock seconds, keep the most recent actual message.
     latest = own_messages.annotate(
-        local_clock=Cast(TruncSecond('created_at', tzinfo=SHANGHAI), output_field=TimeField()),
+        local_clock=Cast(TruncSecond(wall_clock, tzinfo=datetime_timezone.utc), output_field=TimeField()),
     ).annotate(after_midnight=Case(
         When(local_clock__lt=time(6), then=Value(1)), default=Value(0),
     )).order_by('-after_midnight', '-local_clock', '-created_at').values_list('created_at', flat=True).first()
 
     daily_totals = list(own_messages.order_by().annotate(
-        day=TruncDate('created_at', tzinfo=SHANGHAI),
+        day=TruncDate(wall_clock, tzinfo=datetime_timezone.utc),
     ).values('day').annotate(count=Count('id')))
     monthly_counts = [0] * 12
     for row in daily_totals:
