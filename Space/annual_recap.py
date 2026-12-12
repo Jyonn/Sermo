@@ -1,12 +1,12 @@
 """Year-end activity statistics. Personal results never include message bodies."""
-from datetime import datetime, time, timezone as datetime_timezone
+from datetime import datetime, time, timedelta, timezone as datetime_timezone
 from zoneinfo import ZoneInfo
 
 from django.db.models import Case, Count, DateTimeField, ExpressionWrapper, F, TimeField, Value, When
-from django.db.models.functions import Cast, TruncDate, TruncSecond
+from django.db.models.functions import Cast, ExtractHour, TruncDate, TruncSecond
 from django.utils import timezone
 
-from Chat.models import Chat, ChatMemberStatusChoice, ChatPurposeChoice
+from Chat.models import Chat, ChatMemberStatusChoice, ChatPurposeChoice, ChatTypeChoice
 from Message.models import Message, MessageTypeChoice
 from Square.models import Statement, StatementComment, StatementLike
 from Sticker.models import ManagedResource, StickerAsset, StickerSeries
@@ -16,14 +16,64 @@ YEAR = 2026
 SHANGHAI = ZoneInfo('Asia/Shanghai')
 START = datetime(YEAR, 1, 1, tzinfo=SHANGHAI)
 CUTOFF = datetime(YEAR, 12, 21, tzinfo=SHANGHAI)
-MESSAGE_TYPES = (
-    MessageTypeChoice.TEXT, MessageTypeChoice.IMAGE, MessageTypeChoice.FILE,
-    MessageTypeChoice.VIDEO, MessageTypeChoice.AUDIO, MessageTypeChoice.LOCATION,
-    MessageTypeChoice.STICKER, MessageTypeChoice.FORWARD_BUNDLE,
-    MessageTypeChoice.STATEMENT, MessageTypeChoice.ACTIVITY, MessageTypeChoice.PROFILE,
-    MessageTypeChoice.RESEARCH_TASK, MessageTypeChoice.RESEARCH_COMMENT,
-    MessageTypeChoice.RESEARCH_REPLY, MessageTypeChoice.FLASH_IMAGE,
-)
+MESSAGE_FORMATS = {
+    MessageTypeChoice.TEXT: 'text',
+    MessageTypeChoice.IMAGE: 'image',
+    MessageTypeChoice.FLASH_IMAGE: 'image',
+    MessageTypeChoice.VIDEO: 'video',
+    MessageTypeChoice.AUDIO: 'audio',
+    MessageTypeChoice.STICKER: 'sticker',
+    MessageTypeChoice.FILE: 'file',
+    MessageTypeChoice.LOCATION: 'location',
+    MessageTypeChoice.FORWARD_BUNDLE: 'share',
+    MessageTypeChoice.STATEMENT: 'share',
+    MessageTypeChoice.ACTIVITY: 'share',
+    MessageTypeChoice.PROFILE: 'share',
+    MessageTypeChoice.RESEARCH_TASK: 'share',
+    MessageTypeChoice.RESEARCH_COMMENT: 'share',
+    MessageTypeChoice.RESEARCH_REPLY: 'share',
+}
+
+
+def chat_activity(messages, daily_totals, wall_clock):
+    activity = {
+        'first_day': None, 'busiest_day': None, 'longest_streak': None, 'peak_hour': None,
+        'night_count': 0, 'direct_count': 0, 'group_count': 0,
+        'formats': dict.fromkeys(MESSAGE_FORMATS.values(), 0),
+    }
+    if not daily_totals:
+        return activity
+
+    activity['first_day'] = daily_totals[0]['day'].isoformat()
+    busiest = max(daily_totals, key=lambda row: row['count'])
+    activity['busiest_day'] = {'date': busiest['day'].isoformat(), 'count': busiest['count']}
+
+    streak_start = previous = daily_totals[0]['day']
+    for row in daily_totals:
+        day = row['day']
+        if day - previous != timedelta(days=1):
+            streak_start = day
+        days = (day - streak_start).days + 1
+        if activity['longest_streak'] is None or days > activity['longest_streak']['days']:
+            activity['longest_streak'] = {
+                'days': days, 'start': streak_start.isoformat(), 'end': day.isoformat(),
+            }
+        previous = day
+
+    hours = list(messages.annotate(hour=ExtractHour(wall_clock, tzinfo=datetime_timezone.utc)).values(
+        'hour',
+    ).annotate(count=Count('id')).order_by('hour'))
+    if hours:
+        activity['peak_hour'] = max(hours, key=lambda row: row['count'])
+    activity['night_count'] = sum(row['count'] for row in hours if row['hour'] < 6)
+
+    chats = {ChatTypeChoice.DIRECT: 'direct_count', ChatTypeChoice.GROUP: 'group_count'}
+    for row in messages.order_by().values('type', 'chat__chat_type').annotate(count=Count('id')):
+        activity['formats'][MESSAGE_FORMATS[row['type']]] += row['count']
+        channel = chats.get(row['chat__chat_type'])
+        if channel:
+            activity[channel] += row['count']
+    return activity
 
 
 def favorite_public_sticker(messages, request):
@@ -54,7 +104,7 @@ def summarize(user, *, now=None, request=None):
     end = min(now or timezone.now(), CUTOFF)
     space_messages = Message.objects.filter(
         chat__space_id=user.space_id, chat__is_deleted=False, chat__purpose=ChatPurposeChoice.NORMAL,
-        is_deleted=False, type__in=MESSAGE_TYPES, created_at__gte=START, created_at__lt=end,
+        is_deleted=False, type__in=tuple(MESSAGE_FORMATS), created_at__gte=START, created_at__lt=end,
     )
     own_messages = space_messages.filter(
         user=user, chat__chat_members__user=user, chat__chat_members__status=ChatMemberStatusChoice.ACTIVE,
@@ -83,7 +133,7 @@ def summarize(user, *, now=None, request=None):
 
     daily_totals = list(own_messages.order_by().annotate(
         day=TruncDate(wall_clock, tzinfo=datetime_timezone.utc),
-    ).values('day').annotate(count=Count('id')))
+    ).values('day').annotate(count=Count('id')).order_by('day'))
     monthly_counts = [0] * 12
     for row in daily_totals:
         monthly_counts[row['day'].month - 1] += row['count']
@@ -106,6 +156,7 @@ def summarize(user, *, now=None, request=None):
         'active_days': len(daily_totals),
         'monthly_message_counts': monthly_counts,
         'conversation_count': len(conversation_totals),
+        'chat_activity': chat_activity(own_messages, daily_totals, wall_clock),
         'square': square,
         'favorite_chat': favorite_chat,
         'favorite_public_sticker': favorite_public_sticker(space_messages, request),

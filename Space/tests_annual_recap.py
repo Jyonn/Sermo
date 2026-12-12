@@ -63,6 +63,8 @@ class AnnualRecapTests(TestCase):
         self.assertEqual(result['conversation_count'], 1)
         self.assertIsNone(result['square'])
         self.assertEqual(result['favorite_chat'], {'chat_id': self.chat.id, 'count': 1, 'name': None})
+        self.assertEqual(result['chat_activity']['formats']['text'], 1)
+        self.assertEqual(result['chat_activity']['busiest_day'], {'date': '2026-12-20', 'count': 1})
         self.assertNotIn('Private text', str(result))
 
     def test_month_boundaries_and_current_chat_membership(self):
@@ -83,6 +85,8 @@ class AnnualRecapTests(TestCase):
         self.assertEqual(result['space_message_count'], 3)
         self.assertEqual(result['active_days'], 2)
         self.assertEqual(result['conversation_count'], 1)
+        self.assertEqual(result['chat_activity']['formats']['image'], 1)
+        self.assertEqual(sum(result['chat_activity']['formats'].values()), 2)
 
     def test_square_counts_respect_visibility_and_cutoff(self):
         self.space.group_square_enabled = True
@@ -138,3 +142,36 @@ class AnnualRecapTests(TestCase):
         self.assertEqual(result['conversation_count'], 2)
         self.assertEqual(result['favorite_chat']['chat_id'], other_chat.id)
         self.assertEqual(result['latest_local_time'], '2026-02-02T05:45:02.100000+08:00')
+        self.assertEqual(result['chat_activity']['first_day'], '2026-01-31')
+        self.assertEqual(result['chat_activity']['busiest_day'], {'date': '2026-02-01', 'count': 2})
+        self.assertEqual(result['chat_activity']['longest_streak'], {'days': 3, 'start': '2026-01-31', 'end': '2026-02-02'})
+        self.assertEqual(result['chat_activity']['peak_hour'], {'hour': 5, 'count': 2})
+        self.assertEqual(result['chat_activity']['night_count'], 3)
+
+    def test_activity_breakdown_and_streak_gaps(self):
+        direct = Chat.objects.create(space=self.space, chat_type=ChatTypeChoice.DIRECT, created_by=self.user)
+        ChatMember.objects.create(chat=direct, user=self.user, status=ChatMemberStatusChoice.ACTIVE)
+        Message.objects.filter(chat__space=self.space).update(created_at=START - timedelta(seconds=1))
+        for chat, day, hour, kind in (
+            (direct, 0, 5, MessageTypeChoice.IMAGE),
+            (direct, 0, 6, MessageTypeChoice.STICKER),
+            (direct, 1, 6, MessageTypeChoice.FORWARD_BUNDLE),
+            (self.chat, 3, 5, MessageTypeChoice.FLASH_IMAGE),
+            (self.chat, 4, 18, MessageTypeChoice.AUDIO),
+        ):
+            row = Message.objects.create(chat=chat, user=self.user, type=kind)
+            Message.objects.filter(pk=row.pk).update(created_at=START + timedelta(days=day, hours=hour))
+        result = summarize(self.user, now=CUTOFF)
+        self.assertEqual(result['chat_activity'], {
+            'first_day': '2026-01-01',
+            'busiest_day': {'date': '2026-01-01', 'count': 2},
+            'longest_streak': {'days': 2, 'start': '2026-01-01', 'end': '2026-01-02'},
+            'peak_hour': {'hour': 5, 'count': 2},
+            'night_count': 2, 'direct_count': 3, 'group_count': 2,
+            'formats': {'text': 0, 'image': 2, 'video': 0, 'audio': 1, 'sticker': 1,
+                        'file': 0, 'location': 0, 'share': 1},
+        })
+        empty = summarize(self.user, now=START)['chat_activity']
+        self.assertEqual(empty['direct_count'] + empty['group_count'] + sum(empty['formats'].values()), 0)
+        for key in ('first_day', 'busiest_day', 'longest_streak', 'peak_hour'):
+            self.assertIsNone(empty[key])
