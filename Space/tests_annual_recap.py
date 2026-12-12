@@ -1,5 +1,5 @@
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from django.test import TestCase
 
@@ -117,3 +117,24 @@ class AnnualRecapTests(TestCase):
             Message.objects.filter(pk=message.pk).update(created_at=CUTOFF - timedelta(hours=1))
         result = summarize(self.user, now=CUTOFF)
         self.assertEqual(result['favorite_public_sticker'], {'uri': public.resource_uri(), 'count': 1})
+
+    def test_rollup_uses_shanghai_days_and_keeps_night_owl_tie_breaking(self):
+        Message.objects.filter(chat__space=self.space).update(created_at=START - timedelta(seconds=1))
+        other_chat = Chat.objects.create(space=self.space, chat_type=ChatTypeChoice.GROUP, created_by=self.user)
+        ChatMember.objects.create(chat=other_chat, user=self.user, status=ChatMemberStatusChoice.ACTIVE)
+        for chat, local_time in (
+            (self.chat, '2026-01-31T23:59:59+08:00'),
+            (self.chat, '2026-02-01T00:10:00+08:00'),
+            (other_chat, '2026-02-01T05:45:02.900000+08:00'),
+            (other_chat, '2026-02-02T05:45:02.100000+08:00'),
+            (other_chat, '2026-02-02T06:00:00+08:00'),
+        ):
+            row = Message.objects.create(chat=chat, user=self.user, type=MessageTypeChoice.TEXT, content='Hello')
+            Message.objects.filter(pk=row.pk).update(created_at=datetime.fromisoformat(local_time))
+        result = summarize(self.user, now=CUTOFF)
+        self.assertEqual(result['monthly_message_counts'], [1, 4] + [0] * 10)
+        self.assertEqual(result['active_days'], 3)
+        self.assertEqual(result['personal_message_count'], 5)
+        self.assertEqual(result['conversation_count'], 2)
+        self.assertEqual(result['favorite_chat']['chat_id'], other_chat.id)
+        self.assertEqual(result['latest_local_time'], '2026-02-02T05:45:02.100000+08:00')

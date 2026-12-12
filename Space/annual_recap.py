@@ -1,8 +1,9 @@
 """Year-end activity statistics. Personal results never include message bodies."""
-from datetime import datetime
+from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
-from django.db.models import Count
+from django.db.models import Case, Count, TimeField, Value, When
+from django.db.models.functions import Cast, TruncDate, TruncSecond
 from django.utils import timezone
 
 from Chat.models import Chat, ChatMemberStatusChoice, ChatPurposeChoice
@@ -58,9 +59,10 @@ def summarize(user, *, now=None, request=None):
     own_messages = space_messages.filter(
         user=user, chat__chat_members__user=user, chat__chat_members__status=ChatMemberStatusChoice.ACTIVE,
     )
-    favorite_chat = own_messages.order_by().values('chat_id').annotate(
-        count=Count('id', distinct=True),
-    ).order_by('-count', 'chat_id').first()
+    conversation_totals = list(own_messages.order_by().values('chat_id').annotate(
+        count=Count('id'),
+    ).order_by('-count', 'chat_id'))
+    favorite_chat = conversation_totals[0] if conversation_totals else None
     if favorite_chat:
         chat = Chat.objects.get(pk=favorite_chat['chat_id'])
         favorite_chat['name'] = chat.title
@@ -68,20 +70,20 @@ def summarize(user, *, now=None, request=None):
             favorite_chat['name'] = chat.chat_members.filter(
                 status=ChatMemberStatusChoice.ACTIVE, user__is_deleted=False,
             ).exclude(user=user).order_by('id').values_list('user__name', flat=True).first()
-    latest = None
-    latest_rank = None
-    active_dates = set()
-    conversations = set()
+    # Rank times after midnight as part of the previous night. For equal
+    # clock seconds, keep the most recent actual message.
+    latest = own_messages.annotate(
+        local_clock=Cast(TruncSecond('created_at', tzinfo=SHANGHAI), output_field=TimeField()),
+    ).annotate(after_midnight=Case(
+        When(local_clock__lt=time(6), then=Value(1)), default=Value(0),
+    )).order_by('-after_midnight', '-local_clock', '-created_at').values_list('created_at', flat=True).first()
+
+    daily_totals = list(own_messages.order_by().annotate(
+        day=TruncDate('created_at', tzinfo=SHANGHAI),
+    ).values('day').annotate(count=Count('id')))
     monthly_counts = [0] * 12
-    for timestamp, chat_id in own_messages.order_by().values_list('created_at', 'chat_id').iterator():
-        local = timestamp.astimezone(SHANGHAI)
-        active_dates.add(local.date())
-        conversations.add(chat_id)
-        monthly_counts[local.month - 1] += 1
-        # Treat the hours before dawn as part of the previous night.
-        rank = ((local.hour - 6) % 24, local.minute, local.second, local)
-        if latest_rank is None or rank > latest_rank:
-            latest, latest_rank = local, rank
+    for row in daily_totals:
+        monthly_counts[row['day'].month - 1] += row['count']
     square = None
     if user.space.group_square_enabled:
         period = {'created_at__gte': START, 'created_at__lt': end}
@@ -98,11 +100,11 @@ def summarize(user, *, now=None, request=None):
         'through': end.isoformat(),
         'space_message_count': space_messages.count(),
         'personal_message_count': sum(monthly_counts),
-        'active_days': len(active_dates),
+        'active_days': len(daily_totals),
         'monthly_message_counts': monthly_counts,
-        'conversation_count': len(conversations),
+        'conversation_count': len(conversation_totals),
         'square': square,
         'favorite_chat': favorite_chat,
         'favorite_public_sticker': favorite_public_sticker(space_messages, request),
-        'latest_local_time': latest.isoformat() if latest else None,
+        'latest_local_time': latest.astimezone(SHANGHAI).isoformat() if latest else None,
     }
