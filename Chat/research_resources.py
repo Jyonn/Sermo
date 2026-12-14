@@ -134,6 +134,9 @@ class ResearchResourceView(View):
                     creator=request.user, kind=kind, name=name, url=url, media=media)
                 if media:
                     media.recalculate_reference_count()
+                if kind != 'folder':
+                    from Chat.research_notifications import notify_research
+                    notify_research(project, request.user, 'resource', {'resource_id': row.pk, 'task_id': task_id})
                 return serialize(row, request.user, project.chat.is_owner(request.user))
         except (ValueError, TypeError, KeyError) as error:
             return fail(str(error))

@@ -123,6 +123,8 @@ class ResearchMeetingView(View):
                     row=ResearchMeeting.objects.select_for_update().get(pk=command)
                     row.invitation_id=invitation;row.status='invited';row.lease_until=None
                     row.save(update_fields=['invitation_id','status','lease_until'])
+                    from Chat.research_notifications import notify_research
+                    notify_research(project, request.user, 'meeting', {'meeting_id': str(invitation)}, targets=payload['members'])
                     return meeting_json(row)
             except (BindingFailure,ValueError,KeyError,TypeError) as error:
                 status='failed' if isinstance(error,BindingFailure) and error.status<500 else 'unknown'

@@ -60,9 +60,45 @@ class ResearchView(View):
         rows = ResearchProject.objects.filter(chat__space_id=request.user.space_id, chat__is_deleted=False,
             chat__chat_members__user=request.user, chat__chat_members__status=ChatMemberStatusChoice.ACTIVE).select_related('chat')
         if project_id:
+            if 'revision' in request.GET:
+                from Chat.research_workflow import today
+                revision = rows.filter(pk=project_id).values_list('revision', flat=True).first()
+                if revision is None:
+                    return fail('Project unavailable', 404)
+                if (request.GET['revision'] == str(revision)
+                        and request.GET.get('day') == today().isoformat()):
+                    return dict(unchanged=True)
             project = rows.filter(pk=project_id).first()
             return payload(project, request.user) if project else fail('Project unavailable', 404)
-        return [dict(id=p.pk, chat_id=p.chat_id, title=p.chat.title, status=research_status(p.status), start=p.start.isoformat(), end=p.end.isoformat() if p.end else None) for p in rows.order_by('-updated_at')[:200]]
+        from django.db.models import F
+        from Chat.research_workflow import pending_work, response_status, today
+        day = today()
+        directory = []
+        desk = request.GET.get('desk') == '1'
+        # Deep links, the chat panel and legacy clients only need identifiers and titles.
+        columns = ['chat__title', 'status', 'start', 'end']
+        if desk:
+            columns.extend(['tasks', 'workflow'])
+        projects = rows.annotate(my_role=F('chat__chat_members__role')).only(*columns).order_by('-updated_at')[:200]
+        for project in projects.iterator(chunk_size=8):
+            owner = project.my_role == ChatMemberRoleChoice.OWNER
+            project.status = research_status(project.status)
+            summary = dict(id=project.pk, chat_id=project.chat_id, title=project.chat.title,
+                           status=project.status, start=project.start.isoformat(),
+                           end=project.end.isoformat() if project.end else None, owner=owner)
+            if desk and project.status == 'active':
+                project.tasks = response_status(normalize_tasks(project.tasks))
+                tasks = [task for task in project.tasks if task['status'] == 'active'
+                         and (owner or request.user.pk in task['assignees'])]
+                due = sorted(task['end'] for task in tasks if task.get('end'))
+                work = pending_work(project, request.user, owner, day)
+                work.sort(key=lambda row: row['kind'] not in ('response', 'reimbursement'))
+                summary.update(active_tasks=len(tasks), next_due=due[0] if due else None,
+                               overdue=sum(1 for end in due if end < day.isoformat()),
+                               todo_count=len(work), pending=[{key: val for key, val in row.items() if key != 'body'}
+                                                              for row in work[:4]])
+            directory.append(summary)
+        return directory
 
     @auth.require_user
     def post(self, request, project_id=None):
@@ -114,8 +150,10 @@ class ResearchView(View):
                     from Chat.research_workflow import response_status
                     project.tasks = response_status(project.tasks)
                     action = body.get('action')
+                    notify_ids = None
+                    previous_task = None
                     owner = project.chat.is_owner(request.user)
-                    if action not in ('progress', 'progress_edit', 'progress_delete', 'leave', 'resolve_request', 'reimbursement', 'reimbursement_open', 'reimbursement_resubmit') and not owner:
+                    if action not in ('task_step', 'progress', 'progress_edit', 'progress_delete', 'leave', 'resolve_request', 'reimbursement', 'reimbursement_open', 'reimbursement_resubmit') and not owner:
                         return fail('Only the project owner can manage this project', 403)
                     if project.status == 'archived' and action not in ('settings', 'leave', 'dissolve', 'transfer', 'reimbursement_open'):
                         return fail('Archived projects are read-only', 403)
@@ -126,12 +164,13 @@ class ResearchView(View):
                             revoke_displays(project,*calendar_revoke)
                         except BindingFailure as error:
                             return fail(error.code,error.status)
+                    def clean_text(value, key, limit, required=True):
+                        result = text(value, key, limit, required)
+                        check_user_text(request, result, ContentSafetyScene.PROFILE)
+                        return result
+
                     if action in ('milestone', 'reward_types', 'award', 'award_edit', 'resolve_request', 'reimbursement', 'reimbursement_review', 'reimbursement_open', 'reimbursement_resubmit'):
                         from Chat.research_workflow import mutate
-                        def clean_text(value, key, limit, required=True):
-                            result = text(value, key, limit, required)
-                            check_user_text(request, result, ContentSafetyScene.PROFILE)
-                            return result
                         result = mutate(project, request.user, body, active, owner, clean_text)
                         if result is not None:
                             return result
@@ -196,27 +235,46 @@ class ResearchView(View):
                         assignees = body.get('assignees')
                         if not isinstance(assignees, list) or not assignees or any(type(i) is not int or i not in active for i in assignees):
                             raise ValueError('Choose active members')
-                        check_user_text(request, title+'\n'+content, ContentSafetyScene.PROFILE)
                         from Chat.research_workflow import reporting, state
                         rules = reporting(body, state(project)['reward_types'])
                         fields = dict(title=title, body=content, start=start.isoformat(), end=end.isoformat() if end else None, assignees=list(set(assignees)), reporting=rules)
+                        from Chat.research_tasks import editor_fields
                         if action == 'task_edit':
                             task = next((t for t in project.tasks if t['id'] == body.get('task_id')), None)
                             if not task:
                                 raise ValueError('Task unavailable')
+                            previous_task = task.copy()
+                        fields.update(editor_fields(body, previous_task or {}, end, text))
+                        titles = [step['title'] for step in fields.get('steps', [])]
+                        check_user_text(request, '\n'.join([title, content, *titles]), ContentSafetyScene.PROFILE)
+                        if action == 'task_edit':
                             task.update(fields)
                         else:
                             project.tasks.append(dict(id=str(uuid.uuid4()), status='active', progress=[], **fields))
-                    elif action in ('task_status', 'task_dates', 'progress', 'progress_edit', 'progress_delete'):
+                    elif action in ('task_step', 'report_reminder', 'task_status', 'task_dates', 'progress', 'progress_edit', 'progress_delete'):
                         task = next((t for t in project.tasks if t['id'] == body.get('task_id')), None)
                         if not task:
                             return fail('Task unavailable', 404)
-                        if action == 'task_status':
+                        previous_task = task.copy()
+                        if action in ('task_step', 'report_reminder'):
+                            from Chat.research_tasks import check_step, remind_pending
+                            if task['status'] != 'active' or not (owner or request.user.pk in task['assignees']):
+                                return fail('Only active task participants can update a step', 403)
+                            if action == 'task_step':
+                                if not check_step(task, request.user, body):
+                                    return payload(project, request.user)
+                            else:
+                                notify_ids = remind_pending(task, active, request.user.pk)
+                                if not notify_ids:
+                                    return fail('No outstanding reports or already reminded today', 409)
+                        elif action == 'task_status':
                             task['status'] = research_status(body.get('status'))
                         elif action == 'task_dates':
                             start, end = period(body)
                             task['start'] = start.isoformat()
                             task['end'] = end.isoformat() if end else None
+                            if not end:
+                                task['deadline_alert'] = False
                         elif action == 'progress':
                             if task['status'] == 'archived':
                                 return fail('Archived tasks are read-only', 403)
@@ -257,7 +315,7 @@ class ResearchView(View):
                     project.revision += 1
                     project.save()
                     from Chat.research_notifications import notify_research
-                    notify_research(project,request.user,action,body)
+                    notify_research(project, request.user, action, body, targets=notify_ids, previous_task=previous_task)
                 if project_id is None or body.get('action') in ('invite', 'remove', 'leave', 'transfer', 'dissolve'):
                     previous_members = active if project_id else {request.user.pk}
                     transaction.on_commit(lambda: project.chat._emit_state_changed(previous_members))

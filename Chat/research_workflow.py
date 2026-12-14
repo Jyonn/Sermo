@@ -91,6 +91,29 @@ def visible_tasks(project, viewer):
     return tasks
 
 
+def pending_work(project, viewer, owner, day):
+    """Shared by the directory and the current project. Never include another member's claim."""
+    todos = []
+    claims = (project.workflow or {}).get('reimbursements', [])
+    if project.status == 'active':
+        for task in project.tasks:
+            if task['status'] != 'active':
+                continue
+            if not owner and viewer.pk in task['assignees'] and actionable(task, day):
+                for kind in task.get('reporting', {}):
+                    start = period_start(kind, day).isoformat()
+                    if not any(p.get('report_kind') == kind and p['user_id'] == viewer.pk and p.get('period_start') == start for p in task['progress']):
+                        todos.append(dict(id=task['id']+kind, task_id=task['id'], title=task['title'], kind=kind, period_start=start))
+            for progress in task['progress']:
+                if not progress.get('deleted_at') and progress.get('response_to') == viewer.pk and not progress.get('resolved_at'):
+                    todos.append(dict(id=progress['id'], task_id=task['id'], title=task['title'], kind='response', body=progress['body'], progress_id=progress['id']))
+        if owner:
+            todos += [dict(id=r['id'], title=r['title'], kind='reimbursement') for r in claims if r['status'] == 'submitted']
+        else:
+            todos += [dict(id=r['id'], title=r['title'], kind='reimbursement') for r in claims if r['user_id'] == viewer.pk and r['status'] == 'needs_info']
+    return todos
+
+
 def serialize(project, viewer):
     project.tasks = response_status(project.tasks)
     value = state(project)
@@ -106,26 +129,10 @@ def serialize(project, viewer):
     value['comment_awards'] = [{key: row[key] for key in ('id', 'user_id', 'reward_type', 'amount', 'reason', 'source_id', 'task_id', 'origin', 'created_at', 'editable') if key in row} for row in value['ledger'] if row.get('source_id') in active_sources and row['origin'] == 'manual']
     value['reimbursements'] = [r for r in value['reimbursements'] if owner or r['user_id'] == viewer.pk]
     value['ledger'] = [r for r in value['ledger'] if owner or r['user_id'] == viewer.pk]
-    todos = []
     day = today()
     value['report_periods'] = {kind: period_start(kind, day).isoformat() for kind in KINDS}
     value['reportable_task_ids'] = [task['id'] for task in project.tasks if not owner and project.status == 'active' and viewer.pk in task['assignees'] and actionable(task, day)]
-    if project.status == 'active':
-        for task in project.tasks:
-            if task['status'] != 'active':
-                continue
-            if not owner and viewer.pk in task['assignees'] and actionable(task, day):
-                for kind in task.get('reporting', {}):
-                    start = period_start(kind, day).isoformat()
-                    if not any(p.get('report_kind') == kind and p['user_id'] == viewer.pk and p.get('period_start') == start for p in task['progress']):
-                        todos.append(dict(id=task['id']+kind, task_id=task['id'], title=task['title'], kind=kind, period_start=start))
-            for progress in task['progress']:
-                if not progress.get('deleted_at') and progress.get('response_to') == viewer.pk and not progress.get('resolved_at'):
-                    todos.append(dict(id=progress['id'], task_id=task['id'], title=task['title'], kind='response', body=progress['body'], progress_id=progress['id']))
-        if owner:
-            todos += [dict(id=r['id'], title=r['title'], kind='reimbursement') for r in value['reimbursements'] if r['status'] == 'submitted']
-        else:
-            todos += [dict(id=r['id'], title=r['title'], kind='reimbursement') for r in value['reimbursements'] if r['status'] == 'needs_info']
+    todos = pending_work(project, viewer, owner, day)
     from Chat.research_reimbursements import CURRENCIES
     value['reimbursement_currencies'] = list(CURRENCIES)
     value['todos'] = todos

@@ -3038,12 +3038,19 @@ class NotificationEvent(models.Model):
 
         # Older events without a comment ID have no linked comment to open.
         visible_ids = StatementComment.visible_for(user).order_by().values('pk')
+        from Chat.research_inbox import active_projects
+        # The general event feed must respect the same project membership as the inbox.
+        projects = active_projects(user).order_by().values('pk')
         return cls.objects.filter(user=user).alias(
+            research_project_id=Cast(KeyTextTransform('project_id', 'payload'), BigIntegerField()),
             linked_comment_id=Cast(KeyTextTransform('comment_id', 'payload'), BigIntegerField()),
         ).filter(
             ~Q(event_type__in=cls.SQUARE_COMMENT_TYPES)
             | ~Q(payload__has_key='comment_id')
             | Q(linked_comment_id__in=visible_ids)
+        ).filter(
+            ~Q(payload__has_key='notification_category') | ~Q(payload__notification_category='research')
+            | (Q(research_project_id__in=projects) if user.space.research_enabled else Q(pk__in=[]))
         )
 
     @classmethod
@@ -3100,8 +3107,8 @@ class NotificationEvent(models.Model):
 
         kind = payload.get('kind')
         if kind in ('research_task','research_progress','research_update'):
-            title = {'research_task':_('Research task updated'),'research_progress':_('New research progress'),'research_update':_('Research project updated')}[kind]
-            return str(title), str(_('Open FRIENDEN to view it.')) if hide_message_content else str(payload.get('task_title') or payload.get('project_title') or title)
+            from Chat.research_notifications import notification_text
+            return notification_text(payload, actor_name, hide_message_content)
         if kind == 'friend_request':
             title = _('New friend request')
             body = _('You have received a new friend request.')
@@ -3623,6 +3630,9 @@ class NotificationDelivery(models.Model):
     def _web_payload(self):
         from User.web_push_receipts import receipt_token
         payload = dict(self.event.payload or {})
+        if payload.get('project_id') and payload.get('notification_category') == 'research':
+            from Chat.research_notifications import destination
+            payload['research_query'] = destination(payload, self.event_id)
         official_user = self.event.space.official_user
         payload.update(
             notification_event_id=self.event_id,
@@ -3663,6 +3673,19 @@ class NotificationDelivery(models.Model):
                 return str(title), str(body)
             return event.render_delivery_message()
 
+    def _skip_stale_research(self):
+        data = self.event.payload or {}
+        if not data.get('project_id') or data.get('notification_category') != 'research':
+            return False
+        from Chat.research_notifications import deliverable
+        if deliverable(self.event):
+            return False
+        self.status = NotificationDeliveryStatusChoice.SKIPPED
+        self.detail = 'research_read_or_unavailable'
+        self.attempted_at = timezone.now()
+        self.save(update_fields=['status', 'detail', 'attempted_at'])
+        return True
+
     def _skip_hidden_square_comment(self):
         event = self.event
         if NotificationEvent.square_comment_available(
@@ -3701,7 +3724,7 @@ class NotificationDelivery(models.Model):
             self.detail = 'call_expired'
             self.save(update_fields=['status', 'detail'])
             return self
-        if self._skip_hidden_square_comment() or self._skip_online_push():
+        if self._skip_stale_research() or self._skip_hidden_square_comment() or self._skip_online_push():
             return self
         from utils.webpush import WebPushNotConfigured, is_expired_subscription_error, send_web_push
 
@@ -3842,8 +3865,8 @@ class NotificationDelivery(models.Model):
             return None
         payload = self.event.payload or {}
         if payload.get('project_id'):
-            url=f'{FRONTEND_BASE_URL}/{space_slug}/app/research?project={int(payload["project_id"])}'
-            return url+('&task='+str(payload['task_id']) if payload.get('task_id') else '')
+            from Chat.research_notifications import destination
+            return f'{FRONTEND_BASE_URL}/{space_slug}/app/research?{destination(payload, self.event_id)}'
         if self.event.event_type in self.MESSAGE_EVENT_TYPES and payload.get('chat_id'):
             return f'{FRONTEND_BASE_URL}/{space_slug}/app/chats/{payload["chat_id"]}'
         if payload.get('statement_id'):
@@ -4069,7 +4092,7 @@ class NotificationDelivery(models.Model):
             self.detail = 'call_expired'
             self.save(update_fields=['status', 'detail'])
             return self
-        if self._skip_hidden_square_comment():
+        if self._skip_stale_research() or self._skip_hidden_square_comment():
             return self
         if self.channel == UserNotificationChoice.BARK and self._skip_online_push():
             return self

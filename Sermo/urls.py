@@ -17,6 +17,7 @@ Including another URLconf
 from django.urls import path, include
 from Sticker.resources import ResourceCatalogView, ResourceFileView
 from Chat.research import ResearchView
+from Chat.research_inbox import ResearchInboxView
 from Chat.research_resources import ResearchResourceView
 from Chat.research_calendar import ResearchCalendarView
 from Chat.research_chronelle import ResearchChronelleView
@@ -39,6 +40,7 @@ urlpatterns = [
     path('research/<int:project_id>/chronelle/<slug:resource>/<str:identifier>/', ResearchChronelleView.as_view()),
     path('research/<int:project_id>/resources/', ResearchResourceView.as_view()),
     path('research/', ResearchView.as_view()),
+    path('research/inbox/', ResearchInboxView.as_view()),
     path('research/<int:project_id>/', ResearchView.as_view()),
     path('users/', include('User.urls')),
     path('spaces/', include('Space.urls')),

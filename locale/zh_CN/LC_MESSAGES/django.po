@@ -1184,3 +1184,90 @@ msgstr "%(actor)s 接受了%(invitation)s"
 
 msgid "%(actor)s declined the %(invitation)s"
 msgstr "%(actor)s 拒绝了%(invitation)s"
+
+msgid "New assignment"
+msgstr "收到新任务"
+
+msgid "Task details changed"
+msgstr "任务内容有更新"
+
+msgid "Assignment removed"
+msgstr "你已移出这项任务"
+
+msgid "Task dates changed"
+msgstr "任务时间已调整"
+
+msgid "Task archived"
+msgstr "任务已归档"
+
+msgid "Task reopened"
+msgstr "任务已重新开启"
+
+msgid "Checklist completed"
+msgstr "任务清单已全部完成"
+
+msgid "Report requested"
+msgstr "请提交本期汇报"
+
+msgid "Task due today"
+msgstr "任务今天截止"
+
+msgid "New discussion"
+msgstr "任务有新讨论"
+
+msgid "Your reply is requested"
+msgstr "有讨论需要你回应"
+
+msgid "Report submitted"
+msgstr "收到新汇报"
+
+msgid "Project settings changed"
+msgstr "课题信息有更新"
+
+msgid "Project lead changed"
+msgstr "课题负责人已变更"
+
+msgid "Member left"
+msgstr "成员退出了课题"
+
+msgid "Membership changed"
+msgstr "课题成员有变动"
+
+msgid "New team member"
+msgstr "新成员加入课题"
+
+msgid "Milestone updated"
+msgstr "里程碑有更新"
+
+msgid "New research reward"
+msgstr "收到科研奖励"
+
+msgid "Research reward updated"
+msgstr "科研奖励已调整"
+
+msgid "Reimbursement submitted"
+msgstr "有报销待审核"
+
+msgid "Reimbursement reviewed"
+msgstr "报销审核已完成"
+
+msgid "Receipt information needed"
+msgstr "报销需要补充材料"
+
+msgid "Reimbursement declined"
+msgstr "报销未通过审核"
+
+msgid "Reimbursement updated"
+msgstr "报销材料已补充"
+
+msgid "New research material"
+msgstr "新增科研资料"
+
+msgid "Research meeting invitation"
+msgstr "收到组会邀请"
+
+msgid "Research update"
+msgstr "科研动态"
+
+msgid "Open the research inbox to view this update."
+msgstr "打开科研收件箱查看。"

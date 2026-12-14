@@ -19,8 +19,8 @@ def notification_payload(title, body, payload):
         return raw[:limit-3].decode('utf-8', errors='ignore') + '…' if len(raw) > limit else raw.decode('utf-8')
     # Push services have small encrypted payload limits. Do not duplicate full
     # chat content or unrelated event metadata alongside the visible preview.
-    keys = ('chat_id', 'message_id', 'project_id', 'task_id', 'statement_id', 'space_slug', 'notification_event_id', 'event_type', 'icon', 'receipt_token')
-    data = {key: clip(value, 512 if key in ('icon', 'receipt_token') else 128) if isinstance(value, str) else value
+    keys = ('chat_id', 'message_id', 'project_id', 'task_id', 'research_query', 'statement_id', 'space_slug', 'notification_event_id', 'event_type', 'icon', 'receipt_token')
+    data = {key: clip(value, 512 if key in ('icon', 'receipt_token', 'research_query') else 128) if isinstance(value, str) else value
             for key, value in (payload or {}).items() if key in keys and isinstance(value, (str, int, float))}
     data.update(title=clip(title, 256), body=clip(body, 1800))
     encoded = json.dumps(data, ensure_ascii=False, separators=(',', ':'))
