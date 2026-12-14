@@ -181,6 +181,12 @@ class WorkflowTests(TestCase):
         award=p['workflow']['ledger'][0]
         self.assertEqual(self.update(p,dict(action='award_edit',id=award['id'],reward_type='silver',amount=9,reason='No')).status_code,400)
 
+    @patch('Chat.research_workflow.today', return_value=date(2026, 11, 5))
+    def test_previous_day_draft_does_not_consume_current_period(self, _):
+        p = self.project()
+        self.assertEqual(self.report(p, period_start='2026-11-04').status_code, 400)
+        self.assertEqual(self.report(p, period_start='2026-11-05').status_code, 200)
+
     def evidence(self, owner, key):
         asset=MediaAsset.objects.create(source_key='research-test/'+key,kind=MediaAsset.KIND_FILE,source_uri='https://example.com/'+key,file_size=500,status=MediaAsset.STATUS_READY)
         return MediaResource.acquire(owner,asset,MediaAsset.KIND_FILE,key)
@@ -212,6 +218,49 @@ class WorkflowTests(TestCase):
         p=self.update(p,dict(action='settings',status='archived')).json()['body']
         with patch('Chat.research_resources.sign_private_download_url',return_value='https://signed.example/document'):
             self.assertEqual(self.update(p,open_body,self.student).status_code,200)
+
+    def test_claim_rounds_keep_feedback_and_only_latest_notice_is_deliverable(self):
+        from Chat.research_notifications import deliverable
+        from User.models import NotificationEvent
+
+        p = self.project()
+        payment, invoice, extra = [self.evidence(self.student, key) for key in ('payment.pdf', 'inv.pdf', 'extra.pdf')]
+        foreign = self.evidence(self.other, 'private.pdf')
+        item = dict(title='Fee', amount='9.23', currency='CNY', payment_id=payment.pk, invoice_id=invoice.pk)
+        p = self.update(p, dict(action='reimbursement', title='Trip', start='2026-10-04', end='2026-10-05',
+                                notes='Trip notes', items=[item]), self.student).json()['body']
+        initial = NotificationEvent.objects.order_by('-pk').first()
+        self.assertTrue(deliverable(initial))
+        claim_id = p['workflow']['reimbursements'][0]['id']
+        review = dict(action='reimbursement_review', id=claim_id, status='needs_info')
+        self.assertEqual(self.update(p, review).status_code, 400)
+        p = self.update(p, dict(review, notes='Ticket missing')).json()['body']
+        first_review = NotificationEvent.objects.order_by('-pk').first()
+        self.assertTrue(deliverable(first_review))
+        initial.refresh_from_db()
+        self.assertTrue(initial.is_read)
+        resubmit = dict(action='reimbursement_resubmit', id=claim_id, notes='')
+        for invalid in ([], [foreign.pk], [True], [invoice.pk], [extra.pk, extra.pk], [extra.pk] * 7):
+            self.assertEqual(self.update(p, dict(resubmit, evidence=invalid), self.student).status_code, 400)
+        first_review.refresh_from_db()
+        self.assertFalse(first_review.is_read)
+        p = self.update(p, dict(resubmit, evidence=[extra.pk]), self.student).json()['body']
+        first_review.refresh_from_db()
+        self.assertTrue(first_review.is_read)
+        self.assertFalse(deliverable(initial))
+        self.assertTrue(deliverable(NotificationEvent.objects.order_by('-pk').first()))
+        self.assertEqual(extra.recalculate_reference_count(), 1)
+        request = dict(action='reimbursement_open', id=claim_id, resource_id=extra.pk)
+        self.assertEqual(self.update(p, request, self.other).status_code, 400)
+        with patch('Chat.research_resources.sign_private_download_url', return_value='https://signed.example/extra'):
+            self.assertEqual(self.update(p, request).status_code, 200)
+        p = self.update(p, dict(review, status='reviewed', notes='Correct')).json()['body']
+        self.assertFalse(deliverable(first_review))
+        row = p['workflow']['reimbursements'][0]
+        self.assertEqual(row['notes'], 'Trip notes')
+        self.assertEqual([entry['notes'] for entry in row['history']], ['Ticket missing', '', 'Correct'])
+        self.assertEqual(row['history'][1]['evidence'], [extra.pk])
+        self.assertEqual(self.call(self.other, id=p['id']).json()['body']['workflow']['reimbursements'], [])
 
     def test_multi_item_fx_calculation_precision_and_period_validation(self):
         p=self.project()

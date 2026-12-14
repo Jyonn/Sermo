@@ -74,6 +74,37 @@ class ResourceTests(TestCase):
         self.assertEqual(self.request(p, dict(action='add', kind='link', name='Paper', url='https://example.com'), task=task).status_code, 403)
         self.assertEqual(self.request(p, dict(action='open', id=row['id']), task=task).json()['body']['url'], 'https://example.com')
 
+    def test_edit_rechecks_membership_creator_location_and_concurrent_changes(self):
+        project = self.create()
+        self.member(project, self.student)
+        self.member(project, self.other)
+        folder = self.add(project).json()['body']['id']
+        link = self.request(project, dict(action='add', kind='link', name='Dataset', url='https://example.org'), self.student).json()['body']
+        change = dict(action='edit', original_name='Dataset', original_parent=None, name='Cleaned',
+                      id=link['id'], parent_id=folder, url='https://other.example.org')
+        self.assertEqual(self.request(project, change, self.other).status_code, 403)
+        updated = self.request(project, change, self.student).json()['body']
+        self.assertEqual((updated['name'], updated['url'], updated['parent_id']), ('Cleaned', link['url'], folder))
+        self.assertEqual(self.request(project, change).status_code, 409)
+        change.update(original_name='Cleaned', original_parent=folder, parent_id=None)
+        self.assertEqual(self.request(project, change).status_code, 200)
+        self.update(project, dict(action='settings', status='archived'))
+        self.assertEqual(self.request(project, change).status_code, 403)
+
+    def test_folder_moves_cannot_cross_scopes_create_cycles_or_exceed_depth(self):
+        project = self.create()
+        first = self.add(project).json()['body']['id']
+        child = self.add(project, parent_id=first).json()['body']['id']
+        foreign = self.add(self.create()).json()['body']['id']
+        second = self.request(project, dict(action='add', kind='folder', name='B')).json()['body']['id']
+        move = dict(action='edit', name='Moved', original_name='Resource', original_parent=None, id=first)
+        for parent in [first, child, second, foreign, True]:
+            self.assertEqual(self.request(project, dict(move, parent_id=parent)).status_code, 400)
+        self.assertEqual(self.request(project, dict(move, name='B')).status_code, 409)
+        move.update(id=child, original_parent=first, parent_id=second)
+        self.assertEqual(self.request(project, move).status_code, 200)
+        self.assertEqual(self.request(project, dict(move, original_name='Moved', original_parent=second, parent_id=None)).status_code, 200)
+
     def test_project_cleanup_can_collect_nested_directories(self):
         p = self.create()
         first = self.add(p).json()['body']['id']

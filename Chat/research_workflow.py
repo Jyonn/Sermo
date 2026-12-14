@@ -68,6 +68,7 @@ def response_status(tasks):
 
 def visible_tasks(project, viewer):
     tasks = []
+    review_all = bool(viewer and any(t.get('deliveries') for t in project.tasks) and project.chat.is_owner(viewer))
     for task in project.tasks:
         entries = {entry['id']: entry for entry in task['progress']}
         progress = []
@@ -87,7 +88,10 @@ def visible_tasks(project, viewer):
             # A reply with no surviving parent still has its original reference kind.
             progress.append(dict(entry, reply_to=parent or entry.get('reply_to'),
                                  can_edit=owned and writable, can_delete=owned and writable))
-        tasks.append(dict(task, progress=progress, removed_report_submissions=removed_reports))
+        safe = dict(task, progress=progress, removed_report_submissions=removed_reports)
+        if 'deliveries' in safe and not review_all:
+            safe['deliveries'] = [row for row in safe['deliveries'] if viewer and row['user_id'] == viewer.pk]
+        tasks.append(safe)
     return tasks
 
 
@@ -99,6 +103,13 @@ def pending_work(project, viewer, owner, day):
         for task in project.tasks:
             if task['status'] != 'active':
                 continue
+            if task.get('requires_review'):
+                from Chat.research_delivery import latest_deliveries
+                for user_id, entry in latest_deliveries(task).items():
+                    if owner and entry['status'] == 'pending' or (viewer.pk == user_id and entry['status'] == 'changes'):
+                        todos.append(dict(id=entry['id'], task_id=task['id'], title=task['title'],
+                                          kind='review' if owner else 'revise', user_id=user_id,
+                                          body=entry['body'] if owner else entry['note']))
             if not owner and viewer.pk in task['assignees'] and actionable(task, day):
                 for kind in task.get('reporting', {}):
                     start = period_start(kind, day).isoformat()
@@ -154,6 +165,8 @@ def progress_fields(project, task, actor, body, entry, active, owner):
         if kind not in KINDS or kind not in task.get('reporting', {}) or owner or actor.pk not in task['assignees'] or not actionable(task, today()):
             raise ValueError('Only assigned students can submit current reports')
         start = period_start(kind, today()).isoformat()
+        if 'period_start' in body and body['period_start'] != start:
+            raise ValueError('The reporting period has changed. Reopen this task.')
         if any(p['user_id'] == actor.pk and p.get('report_kind') == kind and p.get('period_start') == start for p in task['progress']):
             raise ValueError('A report for this period already exists')
         if type(body.get('waive_reward', False)) is not bool:
@@ -193,6 +206,8 @@ def mutate(project, actor, body, active, owner, clean_text):
         if body.get('id') and not existing:
             raise ValueError('Milestone unavailable')
         if body.get('delete'):
+            if not existing:
+                raise ValueError('Milestone unavailable')
             rows.remove(existing)
         else:
             day = date.fromisoformat(body['date'])
@@ -206,6 +221,8 @@ def mutate(project, actor, body, active, owner, clean_text):
             else:
                 rows.append(row)
             rows.sort(key=lambda r: r['date'])
+        # Make generated identifiers available to the same transaction's notification.
+        body['id'] = identifier
     elif action == 'reward_types':
         rows = body.get('reward_types')
         if not isinstance(rows, list) or not 1 <= len(rows) <= 12:
@@ -252,17 +269,14 @@ def mutate(project, actor, body, active, owner, clean_text):
         row = next((r for r in value['reimbursements'] if r['id'] == body.get('id')), None)
         if not row or row['user_id'] != actor.pk or row['status'] != 'needs_info':
             raise ValueError('Reimbursement unavailable')
-        supplement = clean_text(body, 'notes', 4000)
-        if len(row.get('notes', '')) + len(supplement) > 12000:
-            raise ValueError('Notes limit reached')
-        row['notes'] = row.get('notes', '') + '\n\n' + supplement
-        row['status'] = 'submitted'
-        row['resubmitted_at'] = timezone.now().isoformat()
+        from Chat.research_reimbursements import resubmit_claim
+        resubmit_claim(project, actor, row, body, clean_text)
     elif action == 'reimbursement_review':
         row = next((r for r in value['reimbursements'] if r['id'] == body.get('id')), None)
         if not row or body.get('status') not in ('reviewed', 'needs_info', 'rejected'):
             raise ValueError('Reimbursement unavailable')
-        row.update(status=body['status'], reviewer_id=actor.pk, reviewer_note=clean_text(body, 'notes', 2000, False), reviewed_at=timezone.now().isoformat())
+        from Chat.research_reimbursements import review_claim
+        review_claim(actor, row, body, clean_text)
     elif action == 'reimbursement_open':
         row = next((r for r in value['reimbursements'] if r['id'] == body.get('id')), None)
         if not row or (not owner and row['user_id'] != actor.pk) or body.get('resource_id') not in row['evidence']:

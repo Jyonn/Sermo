@@ -3,7 +3,8 @@ import json
 import uuid
 from datetime import timedelta
 from zoneinfo import ZoneInfo
-from django.db import transaction
+from django.db import connections, transaction
+from django.db.models import Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from django.views import View
@@ -59,7 +60,19 @@ class ResearchMeetingView(View):
     def get(self,request,project_id):
         try:
             project=project_for(request.user,project_id)
-            return [meeting_json(row) for row in project.meetings.order_by('-created_at')[:50]]
+            # A project member who wasn't invited must not see its agenda, location or attendee list.
+            # Unknown/failed sends are private to the organizer for reconciliation.
+            rows = project.meetings.all()
+            user_id = request.user.pk
+            if connections[rows.db].features.supports_json_field_contains:
+                invited = Q(payload__members__contains=[user_id])
+            else:
+                # SQLite has no JSON_CONTAINS. The validated member list has at most 20 slots.
+                invited = Q()
+                for index in range(20):
+                    invited |= Q(**{f'payload__members__{index}': user_id})
+            rows = rows.filter(Q(creator_id=user_id) | (Q(status='invited', invitation_id__isnull=False) & invited))
+            return [meeting_json(row) for row in rows.order_by('-created_at', '-id')[:50]]
         except BindingFailure as error:return fail(error.code,error.status)
 
     @auth.require_user

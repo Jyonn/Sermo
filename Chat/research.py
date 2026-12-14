@@ -44,12 +44,31 @@ def payload(project, viewer=None):
     project.status = research_status(project.status)
     project.tasks = normalize_tasks(project.tasks)
     workflow = serialize(project, viewer) if viewer else {}
+    pending = []
+    if viewer and any(row.user_id == viewer.pk and row.role == ChatMemberRoleChoice.OWNER for row in rows):
+        pending = list(SubmissionInvite.objects.filter(
+            chat=project.chat, status=SubmissionInviteStatusChoice.PENDING, expires_at__gt=timezone.now(),
+        ).values_list('invitee_id', flat=True))
     return dict(id=project.pk, chat_id=project.chat_id, title=project.chat.title, description=project.description,
                 workflow=workflow, start=project.start.isoformat(), end=project.end.isoformat() if project.end else None,
                 status=project.status, revision=project.revision, tasks=visible_tasks(project, viewer),
-                pending_invitee_ids=list(SubmissionInvite.objects.filter(chat=project.chat,status=SubmissionInviteStatusChoice.PENDING,expires_at__gt=timezone.now()).values_list('invitee_id',flat=True)),
+                pending_invitee_ids=pending,
                 members=[dict(id=row.user_id, name=row.user.name, owner=row.role == ChatMemberRoleChoice.OWNER,
                               **row.user.dictify('avatar_uri', 'avatar_cache_key', 'avatar_frame_style')) for row in rows])
+
+
+def incoming_invitations(user):
+    """Only actionable, unexpired invitations for this viewer. Never expose another project's work."""
+    from django.db.models import Exists, OuterRef
+    from Chat.models import SubmissionInvite, SubmissionInviteStatusChoice
+    active = ChatMember.objects.filter(chat_id=OuterRef('chat_id'), status=ChatMemberStatusChoice.ACTIVE)
+    return SubmissionInvite.objects.filter(
+        Exists(active.filter(user_id=OuterRef('inviter_id'), role=ChatMemberRoleChoice.OWNER)),
+        ~Exists(active.filter(user=user)),
+        invitee=user, status=SubmissionInviteStatusChoice.PENDING, expires_at__gt=timezone.now(),
+        chat__space_id=user.space_id, chat__is_deleted=False, chat__purpose=ChatPurposeChoice.RESEARCH,
+        chat__research_project__status='active',
+    ).order_by('-pk')
 
 
 class ResearchView(View):
@@ -98,6 +117,14 @@ class ResearchView(View):
                                todo_count=len(work), pending=[{key: val for key, val in row.items() if key != 'body'}
                                                               for row in work[:4]])
             directory.append(summary)
+        if desk and request.GET.get('invitations') == '1':
+            invites = incoming_invitations(request.user).values(
+                'id', 'chat__title', 'inviter__name', 'expires_at',
+            )[:200]
+            return dict(projects=directory, invitations=[
+                dict(id=row['id'], title=row['chat__title'], inviter=row['inviter__name'],
+                     expires_at=row['expires_at'].timestamp()) for row in invites
+            ])
         return directory
 
     @auth.require_user
@@ -153,7 +180,7 @@ class ResearchView(View):
                     notify_ids = None
                     previous_task = None
                     owner = project.chat.is_owner(request.user)
-                    if action not in ('task_step', 'progress', 'progress_edit', 'progress_delete', 'leave', 'resolve_request', 'reimbursement', 'reimbursement_open', 'reimbursement_resubmit') and not owner:
+                    if action not in ('submit_delivery', 'task_step', 'progress', 'progress_edit', 'progress_delete', 'leave', 'resolve_request', 'reimbursement', 'reimbursement_open', 'reimbursement_resubmit') and not owner:
                         return fail('Only the project owner can manage this project', 403)
                     if project.status == 'archived' and action not in ('settings', 'leave', 'dissolve', 'transfer', 'reimbursement_open'):
                         return fail('Archived projects are read-only', 403)
@@ -192,6 +219,9 @@ class ResearchView(View):
                         member = members(project).filter(user_id=user_id).first()
                         if not member or member.role == ChatMemberRoleChoice.OWNER:
                             return fail('Transfer ownership before leaving or removing the owner')
+                        from Chat.research_delivery import close_deliveries
+                        for task in project.tasks:
+                            close_deliveries(task, {member.user_id})
                         member.status = ChatMemberStatusChoice.LEFT if action == 'leave' else ChatMemberStatusChoice.KICKED
                         member.left_at = timezone.now()
                         member.save()
@@ -199,6 +229,9 @@ class ResearchView(View):
                         target = members(project).filter(user_id=body.get('user_id')).first()
                         if not target or target.user_id == request.user.pk:
                             return fail('Choose another active member')
+                        from Chat.research_delivery import close_deliveries
+                        for task in project.tasks:
+                            close_deliveries(task, {target.user_id})
                         members(project).filter(user=request.user).update(role=ChatMemberRoleChoice.MEMBER)
                         target.role = ChatMemberRoleChoice.OWNER
                         target.save()
@@ -245,12 +278,33 @@ class ResearchView(View):
                                 raise ValueError('Task unavailable')
                             previous_task = task.copy()
                         fields.update(editor_fields(body, previous_task or {}, end, text))
+                        if 'requires_review' in body:
+                            enabled = body['requires_review']
+                            if type(enabled) is not bool or (enabled and set(assignees) == {request.user.pk}):
+                                raise ValueError('Select a student for review')
+                            fields['requires_review'] = enabled
                         titles = [step['title'] for step in fields.get('steps', [])]
                         check_user_text(request, '\n'.join([title, content, *titles]), ContentSafetyScene.PROFILE)
                         if action == 'task_edit':
+                            from Chat.research_delivery import close_deliveries
+                            remaining = set(assignees) if fields.get('requires_review', task.get('requires_review')) else set()
+                            close_deliveries(task, set(task['assignees']) - remaining)
                             task.update(fields)
                         else:
                             project.tasks.append(dict(id=str(uuid.uuid4()), status='active', progress=[], **fields))
+                    elif action in ('submit_delivery', 'review_delivery'):
+                        from Chat.research_delivery import submit, review
+                        task = next((t for t in project.tasks if t['id'] == body.get('task_id')), None)
+                        if not task or task['status'] != 'active' or not task.get('requires_review'):
+                            return fail('Review unavailable', 403)
+                        if action == 'submit_delivery':
+                            if owner or request.user.pk not in task['assignees']:
+                                return fail('Only assignees can submit work', 403)
+                            changed = submit(project, task, request.user, body, clean_text)
+                        else:
+                            changed = review(project, task, request.user, active, body, clean_text)
+                        if not changed:
+                            return fail('Submission already processed', 409)
                     elif action in ('task_step', 'report_reminder', 'task_status', 'task_dates', 'progress', 'progress_edit', 'progress_delete'):
                         task = next((t for t in project.tasks if t['id'] == body.get('task_id')), None)
                         if not task:
@@ -314,7 +368,9 @@ class ResearchView(View):
                         raise ValueError('Project content limit reached')
                     project.revision += 1
                     project.save()
+                    from Chat.research_inbox import acknowledge_response
                     from Chat.research_notifications import notify_research
+                    acknowledge_response(project, request.user, action, body)
                     notify_research(project, request.user, action, body, targets=notify_ids, previous_task=previous_task)
                 if project_id is None or body.get('action') in ('invite', 'remove', 'leave', 'transfer', 'dissolve'):
                     previous_members = active if project_id else {request.user.pk}

@@ -7,7 +7,7 @@ from django.utils import timezone
 from Chat import tests_research as fixtures
 from Chat.management.commands.remind_research_deadlines import schedule
 from Chat.models import ChatMember, ChatMemberStatusChoice, ChatUserPreference, ResearchProject
-from Chat.research_notifications import deliverable
+from Chat.research_notifications import deliverable, destination
 from Chat.research_workflow import today
 from User.models import NotificationDelivery, NotificationEvent
 from utils import auth
@@ -48,6 +48,143 @@ class CollaborationTests(TestCase):
         self.assertEqual(response.status_code, expected, response.content)
         return response.json()['body']
 
+    def test_visible_workbench_detects_changes_without_new_notifications(self):
+        def watch():
+            return self.inbox(self.owner, query='?brief=1&watch=1')
+        first = watch()
+        self.assertEqual(first, watch())
+        self.assertEqual(set(first), {'unread', 'latest', 'change_token', 'invitations'})
+        self.assertEqual(first['invitations'], 0)
+        self.assertNotIn('change_token', self.inbox(self.owner, query='?brief=1'))
+        self.change(dict(action='settings', title='New title', description='Private'))
+        next_state = watch()
+        self.assertNotEqual(first['change_token'], next_state['change_token'])
+        self.assertEqual(first['latest'], next_state['latest'])
+        with patch('Chat.research_workflow.today', return_value=today()+timedelta(days=1)):
+            self.assertNotEqual(next_state['change_token'], watch()['change_token'])
+
+    def test_private_handoff_review_revisions_and_stale_pushes(self):
+        submit = dict(action='submit_delivery', task_id=self.task_id, body='Private protocol link')
+        self.change(submit, self.student, 403)
+        self.change(dict(self.data, action='task_edit', task_id=self.task_id, requires_review=True,
+                         assignees=[self.student.pk, self.other.pk]))
+        self.change(submit, self.owner, 403)
+        schedule(self.p['id'], today())
+        due = NotificationEvent.objects.get(payload__notice='deadline', user=self.student)
+        self.assertTrue(deliverable(due))
+        self.change(submit, self.student)
+        self.assertFalse(deliverable(due))
+        self.change(submit, self.student, 409)
+        record = self.p['tasks'][0]['deliveries'][0]
+        self.assertEqual(record['status'], 'pending')
+        self.assertEqual(self.call(self.other, id=self.p['id']).json()['body']['tasks'][0]['deliveries'], [])
+        event = NotificationEvent.objects.get(payload__notice='submit_delivery')
+        self.assertTrue(deliverable(event))
+        self.assertEqual(event.user, self.owner)
+        self.assertNotIn(submit['body'], str(event.payload))
+        self.assertEqual(self.inbox(self.owner)['items'][0]['delivery_id'], record['id'])
+        mentor = self.call(self.owner, id=self.p['id']).json()['body']
+        self.assertEqual(mentor['workflow']['todos'][0]['kind'], 'review')
+        self.assertEqual(mentor['workflow']['todos'][0]['id'], record['id'])
+        review = dict(action='review_delivery', task_id=self.task_id, delivery_id=record['id'], result='changes')
+        self.change(review, self.student, 403)
+        self.change(review, self.other, 403)
+        self.change(review, self.owner, 400)
+        event.refresh_from_db()
+        self.assertFalse(event.is_read)
+        self.change(dict(review, note='Correct the source'))
+        event.refresh_from_db()
+        self.assertTrue(event.is_read)
+        self.assertFalse(deliverable(event))
+        changed = NotificationEvent.objects.get(payload__notice='changes')
+        self.assertTrue(deliverable(changed))
+        self.assertEqual(changed.user, self.student)
+        self.assertNotIn('Correct the source', str(changed.payload))
+        self.assertNotIn('Correct the source', str(self.call(self.other, id=self.p['id']).json()))
+        student = self.call(self.student, id=self.p['id']).json()['body']
+        self.assertEqual(student['workflow']['todos'][0]['kind'], 'revise')
+        self.change(dict(submit, body='Revised'), self.student)
+        changed.refresh_from_db()
+        self.assertTrue(changed.is_read)
+        self.assertFalse(deliverable(changed))
+        self.change(dict(review, result='accepted'), self.owner, 409)
+        current = self.p['tasks'][0]['deliveries'][0]
+        self.change(dict(review, result='accepted', delivery_id=current['id']))
+        self.assertEqual([e['status'] for e in self.p['tasks'][0]['deliveries']], ['accepted', 'changes'])
+        self.assertTrue(deliverable(NotificationEvent.objects.get(payload__notice='accepted')))
+        self.assertEqual(self.p['workflow']['todos'], [])
+        self.change(submit, self.student, 409)
+        self.assertEqual([r['kind'] for r in self.call(self.student, id=self.p['id']).json()['body']['workflow']['todos']], ['daily'])
+
+    @patch('Chat.research_resources.sign_private_download_url', return_value='https://example.test/temporary')
+    def test_handoff_files_and_feedback_stay_with_the_version_and_participants(self, sign):
+        from Message.models import MediaAsset, MediaResource
+        from Chat.models import ResearchEvidence, ResearchResource
+        def upload(member, name):
+            asset = MediaAsset.objects.create(source_key=name, source_uri='https://example.test/' + name,
+                                               kind=MediaAsset.KIND_FILE, status=MediaAsset.STATUS_READY, file_size=512)
+            return MediaResource.acquire(member, asset, MediaAsset.KIND_FILE, name).pk
+
+        original = upload(self.student, 'trial.pdf')
+        corrected = upload(self.student, 'revised.pdf')
+        annotated = upload(self.owner, 'comments.pdf')
+        self.change(dict(self.data, action='task_edit', task_id=self.task_id, requires_review=True,
+                         assignees=[self.student.pk, self.other.pk]))
+        submit = dict(action='submit_delivery', task_id=self.task_id, body='Summary')
+        for invalid in [[original, original], [original] * 7, [annotated], [True], 'invalid']:
+            self.change(dict(submit, files=invalid), self.student, 400)
+        self.assertFalse(ResearchEvidence.objects.exists())
+        self.change(dict(submit, files=[original]), self.student)
+        entry = self.p['tasks'][0]['deliveries'][0]
+        self.assertEqual(entry['files'], [dict(id=original, name='trial.pdf', size=512)])
+        self.change(dict(action='review_delivery', task_id=self.task_id, delivery_id=entry['id'],
+                         result='changes', note='Check table 2', files=[annotated]))
+        self.change(dict(submit, files=[corrected]), self.student)
+        latest, earlier = self.p['tasks'][0]['deliveries']
+        self.assertEqual(earlier['feedback'][0]['id'], annotated)
+        self.assertNotIn('feedback', latest)
+        self.assertNotIn('trial.pdf', str(self.call(self.other, id=self.p['id']).json()))
+        self.assertEqual(ResearchEvidence.objects.count(), 3)
+        self.assertFalse(ResearchResource.objects.exists())
+
+        def preview(viewer, file_id, version=entry):
+            return self.client.post(f"/research/{self.p['id']}/resources/",
+                                    json.dumps(dict(action='open_delivery', task_id=self.task_id,
+                                                    delivery_id=version['id'], resource_id=file_id)),
+                                    content_type='application/json',
+                                    HTTP_AUTHORIZATION='Bearer ' + auth.get_login_token(viewer)['auth'])
+
+        self.assertEqual(preview(self.student, original, latest).status_code, 404)
+        self.assertEqual(preview(self.other, original).status_code, 404)
+        self.assertEqual(preview(self.other, annotated).status_code, 404)
+        sign.assert_not_called()
+        self.assertEqual(preview(self.owner, original).json()['body']['name'], 'trial.pdf')
+        self.assertEqual(preview(self.student, annotated).json()['body']['name'], 'comments.pdf')
+        self.assertEqual(preview(self.owner, corrected, latest).status_code, 200)
+        ChatMember.objects.filter(chat_id=self.p['chat_id'], user=self.student).update(status=ChatMemberStatusChoice.LEFT)
+        self.assertEqual(preview(self.student, annotated).status_code, 404)
+
+    def test_handoff_rechecks_membership_reassignment_archiving_and_versions(self):
+        enable = dict(self.data, action='task_edit', task_id=self.task_id, requires_review=True)
+        submit = dict(action='submit_delivery', task_id=self.task_id, body='Private draft')
+        self.change(enable)
+        self.change(submit, self.other, 403)
+        before = self.p
+        self.change(submit, self.student)
+        self.assertEqual(self.update(before, submit, self.student).status_code, 409)
+        event = NotificationEvent.objects.get(payload__notice='submit_delivery')
+        self.change(dict(enable, assignees=[self.other.pk]))
+        self.assertFalse(deliverable(event))
+        self.assertEqual(self.p['workflow']['todos'], [])
+        self.change(enable)
+        self.change(dict(action='task_status', task_id=self.task_id, status='archived'))
+        self.change(submit, self.student, 403)
+        self.change(dict(action='task_status', task_id=self.task_id, status='active'))
+        self.change(submit, self.student)
+        self.change(dict(action='remove', user_id=self.student.pk))
+        self.assertEqual(self.p['workflow']['todos'], [])
+        self.assertFalse(deliverable(NotificationEvent.objects.filter(payload__notice='submit_delivery').latest('pk')))
+
     def test_feed_read_cursor_is_scoped_and_does_not_consume_new_arrivals(self):
         first = self.inbox(self.student)
         self.assertEqual(first['unread'], 1)
@@ -68,6 +205,55 @@ class CollaborationTests(TestCase):
         self.inbox(self.student, {}, expected=400)
         self.inbox(self.student, {'id': True}, expected=400)
         self.inbox(self.student, query='?before=-4', expected=400)
+
+    def test_discussion_receipts_exclude_assignments_other_users_and_newer_replies(self):
+        assignment = self.inbox(self.student)['latest']
+        self.change(dict(action='progress', task_id=self.task_id, body='Question', response_to=self.student.pk))
+        question = self.p['tasks'][0]['progress'][0]
+        query = '?discussion=' + self.task_id
+        items = self.inbox(self.student, query=query)['entries']
+        self.assertEqual(items, [dict(progress_id=question['id'], id=self.inbox(self.student)['latest'])])
+        self.assertEqual(self.inbox(self.other, query=query)['entries'], [])
+        self.change(dict(action='progress', task_id=self.task_id, body='Follow up', response_to=self.student.pk))
+        ack = {'discussion_ids': [assignment, items[0]['id']]}
+        self.inbox(self.other, ack)
+        self.assertEqual(len(self.inbox(self.student, query=query)['entries']), 2)
+        self.assertEqual(self.inbox(self.student, ack)['unread'], 2)
+        self.assertEqual(self.inbox(self.student, ack)['unread'], 2)
+        self.assertEqual(len(self.inbox(self.student, query=query)['entries']), 1)
+        self.assertFalse(deliverable(NotificationEvent.objects.get(pk=items[0]['id'])))
+        for invalid in [[], True, [0], [True], [1] * 21, ['3']]:
+            self.inbox(self.student, {'discussion_ids': invalid}, expected=400)
+
+    def test_filter_and_mark_only_one_project_at_a_stable_cursor(self):
+        other = self.create()
+        self.member(other, self.student)
+        self.assertEqual(self.update(other, self.data).status_code, 200)
+        response = self.inbox(self.student, query='?unread=1&project=' + str(other['id']))
+        self.assertEqual((response['unread'], response['project_unread']), (2, 1))
+        self.assertEqual([row['project_id'] for row in response['items']], [other['id']])
+        self.change(dict(action='progress', task_id=self.task_id, body='After the cursor', response_to=self.student.pk))
+        marked = self.inbox(self.student, dict(project=self.p['id'], through=response['latest']))
+        self.assertEqual(marked['unread'], 2)
+        self.assertEqual(self.inbox(self.student, query='?project=' + str(other['id']))['project_unread'], 1)
+        self.assertEqual(self.inbox(self.student, query='?project=1234567')['items'], [])
+        self.inbox(self.student, query='?project=invalid', expected=400)
+        for invalid in (False, 0, -5, None, 'not-an-id'):
+            self.inbox(self.student, dict(through=response['latest'], project=invalid), expected=400)
+        self.assertEqual(self.inbox(self.student)['unread'], 2)
+
+    def test_milestone_links_follow_changes_and_retired_records_do_not_send(self):
+        self.change(dict(action='milestone', date=today().isoformat(), title='Presentation', body='Private details'))
+        entry = self.inbox(self.student)['items'][0]
+        key = self.p['workflow']['milestones'][0]['id']
+        self.assertEqual(entry['milestone_id'], key)
+        event = NotificationEvent.objects.get(pk=entry['id'])
+        self.assertIn('milestone=' + key, destination(event.payload, event.pk))
+        self.assertNotIn('Private details', str(entry))
+        self.assertTrue(deliverable(event))
+        self.change(dict(action='milestone', id=key, delete=True))
+        self.assertFalse(deliverable(event))
+        self.change(dict(action='milestone', delete=True), expected=400)
 
     def test_pagination_only_shows_recent_research_events(self):
         original = NotificationEvent.objects.get(user=self.student, payload__notice='task')
@@ -251,6 +437,60 @@ class CollaborationTests(TestCase):
         self.assertIn('progress=' + event.payload['progress_id'], url)
         self.assertNotIn('Confidential', str(email.call_args))
         self.assertNotIn('Confidential', str(instant.bark.call_args))
+
+    @patch("User.models.send_reviewable_mail", return_value={"request_id": "test-lab"})
+    def test_cancelled_research_mail_does_not_block_newer_events(self, email):
+        from User.models import NotificationPreference, UserNotificationChoice as Channel, NotificationDeliveryStatusChoice as Status
+        user = self.student
+        user.email = 'sample@example.test'
+        user.email_verified_at = timezone.now()
+        user.last_heartbeat = timezone.now() - timedelta(hours=2)
+        user.save(update_fields=['email', 'email_verified_at', 'last_heartbeat'])
+        pref = NotificationPreference.set_preference(user, Channel.EMAIL, enabled=True)
+        first = NotificationEvent.objects.get(payload__notice='task')
+        queued, _ = NotificationDelivery.get_or_create_for_route(first, Channel.EMAIL)
+        self.inbox(user, {'id': first.id})
+        queued.refresh_from_db()
+        self.assertEqual(queued.status, Status.SKIPPED)
+        # Also exercise a delivery already claimed when its discussion became unavailable.
+        self.change(dict(action='progress', task_id=self.task_id, body='A', response_to=user.pk))
+        question = NotificationEvent.objects.get(payload__notice='request')
+        cancelled, _ = NotificationDelivery.get_or_create_for_route(question, Channel.EMAIL)
+        self.change(dict(action='progress', task_id=self.task_id, body='Answered', reply_to=question.payload['progress_id']), user)
+        cancelled._attempt_send(pref)
+        self.assertEqual(cancelled.status, Status.SKIPPED)
+        self.assertFalse(NotificationDelivery._email_cooldown_active(user, pref))
+        self.change(dict(action='progress', task_id=self.task_id, body='New question', response_to=user.pk))
+        latest = NotificationEvent.objects.filter(payload__notice='request').latest('pk')
+        NotificationDelivery.get_or_create_for_route(latest, Channel.EMAIL)
+        NotificationDelivery.process_pending(user)
+        email.assert_called_once()
+        self.assertIn(latest.payload['progress_id'], email.call_args.kwargs['action_url'])
+        self.assertTrue(NotificationDelivery._email_cooldown_active(user, pref))
+
+    def test_non_recurring_meeting_reminders_stop_when_meeting_ends_or_is_restricted(self):
+        from uuid import uuid4
+        from Chat.models import ResearchMeeting
+        from Chat.research_notifications import notify_research
+        project = ResearchProject.objects.get(pk=self.p['id'])
+        invitation = uuid4()
+        meeting = ResearchMeeting.objects.create(
+            project=project, creator=self.owner, status='invited', invitation_id=invitation,
+            payload={'members': [self.owner.pk, self.student.pk], 'end': (timezone.now() + timedelta(hours=1)).isoformat()},
+        )
+        ids = notify_research(project, self.owner, 'meeting', {'meeting_id': str(invitation)}, targets=meeting.payload['members'])
+        self.assertEqual(len(ids), 1)
+        event = NotificationEvent.objects.get(pk=ids[0])
+        self.assertTrue(deliverable(event))
+        meeting.payload['end'] = timezone.now().isoformat()
+        meeting.save()
+        self.assertFalse(deliverable(event))
+        meeting.payload['recurrence'] = {'frequency': 'weekly'}
+        meeting.save()
+        self.assertTrue(deliverable(event))
+        meeting.payload['members'] = [self.owner.pk]
+        meeting.save()
+        self.assertFalse(deliverable(event))
 
     @patch("User.models.send_reviewable_mail")
     def test_mark_read_cancels_queued_email(self, email):

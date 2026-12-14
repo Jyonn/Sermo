@@ -2,6 +2,8 @@
 from datetime import date
 from urllib.parse import urlencode
 
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 from django.utils.translation import gettext as _, gettext_noop
 
 from Chat.models import ChatMemberRoleChoice, ChatUserPreference
@@ -15,6 +17,10 @@ TITLES = {
     'task_dates': gettext_noop('Task dates changed'),
     'archive': gettext_noop('Task archived'),
     'restore': gettext_noop('Task reopened'),
+    'submit_delivery': gettext_noop('Work ready for review'),
+    'review_delivery': gettext_noop('Submission reviewed'),
+    'accepted': gettext_noop('Submission accepted'),
+    'changes': gettext_noop('Revisions requested'),
     'steps_done': gettext_noop('Checklist completed'),
     'report_reminder': gettext_noop('Report requested'),
     'deadline': gettext_noop('Task due today'),
@@ -54,12 +60,17 @@ def notification_text(payload, actor, hidden):
 
 def destination(payload, event_id):
     params = {'project': payload['project_id'], 'notice': event_id}
-    for key, field in (('task', 'task_id'), ('progress', 'progress_id'), ('claim', 'claim_id'), ('resource', 'resource_id')):
+    for key, field in (('task', 'task_id'), ('progress', 'progress_id'), ('claim', 'claim_id'), ('resource', 'resource_id'),
+                       ('delivery', 'delivery_id')):
         if payload.get(field):
             params[key] = payload[field]
     action = payload.get('action')
     if action == 'report_reminder' and payload.get('report_kind') and payload.get('period_start'):
         params.update(report=payload['report_kind'], period=payload['period_start'])
+    elif action == 'milestone':
+        params['calendar'] = '1'
+        if payload.get('milestone_id'):
+            params['milestone'] = payload['milestone_id']
     elif action == 'meeting':
         params['calendar'] = '1'
         params['meeting'] = payload['meeting_id']
@@ -86,6 +97,7 @@ def notify_research(project, actor, action, body, *, targets=None, previous_task
         if not record:
             return []
         payload['claim_id'] = record['id']
+        payload['claim_revision'] = len(record.get('history', []))
         recipients = {record['user_id']} if action == 'reimbursement_review' else owners
         if action == 'reimbursement_review' and record['status'] in ('needs_info', 'rejected'):
             notice = record['status']
@@ -100,12 +112,14 @@ def notify_research(project, actor, action, body, *, targets=None, previous_task
                                                          for p in t['progress'])), None)
             if source:
                 payload.update(task_id=source['id'], task_title=source['title'], progress_id=record['source_id'])
+    elif action == 'milestone' and not body.get('delete'):
+        payload['milestone_id'] = body['id']
     elif action == 'meeting':
         payload['meeting_id'] = body['meeting_id']
     elif action == 'resource':
         payload['resource_id'] = body['resource_id']
     if action in ('task', 'task_edit', 'task_dates', 'task_status', 'task_step', 'progress',
-                  'report_reminder', 'deadline', 'resource'):
+                  'report_reminder', 'deadline', 'resource', 'submit_delivery', 'review_delivery'):
         task = project.tasks[-1] if action == 'task' else next((t for t in project.tasks if t['id'] == body.get('task_id')), None)
     if task:
         payload.update(kind='research_task', task_id=task['id'], task_title=task['title'])
@@ -114,7 +128,19 @@ def notify_research(project, actor, action, body, *, targets=None, previous_task
             recipients.update(previous_task['assignees'])
         if action in ('task_dates', 'task_status', 'task_edit') and previous_task == task:
             return []
-        if action == 'task_status':
+        if action == 'submit_delivery':
+            recipients = owners
+            payload['delivery_id'] = task['deliveries'][0]['id']
+        elif action == 'review_delivery':
+            reviewed = next(row for row in task['deliveries'] if row['id'] == body['delivery_id'])
+            recipients = {reviewed['user_id']}
+            notice = reviewed['status']
+            payload['delivery_id'] = reviewed['id']
+        elif action == 'deadline':
+            from Chat.research_delivery import latest_deliveries
+            recipients.difference_update(uid for uid, row in latest_deliveries(task).items()
+                                         if row['status'] in ('pending', 'accepted'))
+        elif action == 'task_status':
             notice = 'archive' if task['status'] == 'archived' else 'restore'
         elif action == 'task_step':
             if not all(step['done'] for step in task['steps']):
@@ -139,7 +165,7 @@ def notify_research(project, actor, action, body, *, targets=None, previous_task
                 if notice != 'reply':
                     recipients = set()
                 recipients.add(entry['response_to'])
-    elif action in ('task_step', 'deadline', 'progress', 'report_reminder'):
+    elif action in ('task_step', 'deadline', 'progress', 'report_reminder', 'submit_delivery', 'review_delivery'):
         return []
     if targets is not None:
         recipients.intersection_update(targets)
@@ -185,21 +211,41 @@ def deliverable(event):
     muted = ChatUserPreference.objects.filter(user_id=event.user_id, notifications_muted=True)
     projects = projects.exclude(chat_id__in=muted.values('chat_id'))
     action = data.get('action')
+    if action == 'meeting':
+        from Chat.models import ResearchMeeting
+        from uuid import UUID
+        try:
+            invitation = UUID(str(data.get('meeting_id')))
+        except ValueError:
+            return False
+        meeting = ResearchMeeting.objects.filter(
+            invitation_id=invitation, project__in=projects.filter(status='active'), status='invited',
+        ).only('payload').first()
+        if not meeting or event.user_id not in meeting.payload.get('members', []):
+            return False
+        if meeting.payload.get('recurrence'):
+            return True
+        end = parse_datetime(meeting.payload.get('end') or '')
+        return bool(end and timezone.is_aware(end) and end > timezone.now())
     if action in ('reimbursement', 'reimbursement_resubmit', 'reimbursement_review'):
-        project = projects.only('workflow', 'chat_id').first()
+        project = projects.filter(status='active').only('workflow', 'chat_id').first()
         if not project:
             return False
         claim = next((r for r in (project.workflow or {}).get('reimbursements', [])
                       if r['id'] == data.get('claim_id')), None)
-        if not claim:
+        if not claim or len(claim.get('history', [])) != data.get('claim_revision', 0):
             return False
         if action == 'reimbursement_review':
             return claim['user_id'] == event.user_id and claim['status'] != 'submitted'
         return claim['status'] == 'submitted' and project.chat.is_owner(event.user)
     if data.get('resource_id'):
-        return projects.filter(resources__pk=data['resource_id']).exists()
+        return projects.filter(status='active', resources__pk=data['resource_id']).exists()
+    if data.get('milestone_id'):
+        project = projects.filter(status='active').only('workflow').first()
+        return bool(project and any(row['id'] == data['milestone_id']
+                                    for row in (project.workflow or {}).get('milestones', [])))
     notice = data.get('notice')
-    if notice not in ('task', 'unassigned', 'task_edit', 'task_dates', 'archive', 'restore',
+    if notice not in ('submit_delivery', 'accepted', 'changes', 'task', 'unassigned', 'task_edit', 'task_dates', 'archive', 'restore',
                       'deadline', 'report_reminder', 'request', 'steps_done') and not data.get('progress_id'):
         return projects.exists()
     project = projects.filter(status='active').only('tasks', 'chat_id').first()
@@ -213,6 +259,14 @@ def deliverable(event):
         return task['status'] == 'archived' and assigned
     if task['status'] != 'active':
         return False
+    if action in ('submit_delivery', 'review_delivery'):
+        from Chat.research_delivery import latest_deliveries
+        delivery = next((d for d in latest_deliveries(task).values() if d['id'] == data.get('delivery_id')), None)
+        if not delivery:
+            return False
+        if action == 'submit_delivery':
+            return delivery['status'] == 'pending' and project.chat.is_owner(event.user)
+        return delivery['user_id'] == event.user_id and delivery['status'] == notice
     # A queued assignment must still match the roster, even after multiple edits.
     if notice == 'unassigned':
         return not assigned
@@ -222,6 +276,8 @@ def deliverable(event):
         entry = next((p for p in task['progress'] if p['id'] == data['progress_id']), None)
         if not entry or entry.get('deleted_at'):
             return False
+        if data.get('notice') == 'report':
+            return project.chat.is_owner(event.user)
         if data.get('notice') == 'request':
             return entry.get('response_to') == event.user_id and not entry.get('resolved_at')
         return True
@@ -231,7 +287,10 @@ def deliverable(event):
         return False
     day = today()
     if data['notice'] == 'deadline':
-        return task.get('deadline_alert') and task.get('end') == day.isoformat()
+        from Chat.research_delivery import latest_deliveries
+        current = latest_deliveries(task).get(event.user_id, {})
+        return (task.get('deadline_alert') and task.get('end') == day.isoformat()
+                and current.get('status') not in ('pending', 'accepted'))
     owner_id = project.chat.active_members().filter(role=ChatMemberRoleChoice.OWNER).values_list('user_id', flat=True).first()
     return (task.get('reminded_on') == day.isoformat() and data.get('report_kind') in task.get('reporting', {})
             and event.user_id in pending_reports(task, {event.user_id}, owner_id, day))

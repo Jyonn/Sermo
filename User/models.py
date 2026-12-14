@@ -3584,6 +3584,9 @@ class NotificationDelivery(models.Model):
             event__user=user,
             channel=UserNotificationChoice.EMAIL,
             attempted_at__isnull=False,
+        ).exclude(
+            # A research reminder discarded before dispatch must not delay a newer request.
+            status=NotificationDeliveryStatusChoice.SKIPPED, detail='research_read_or_unavailable',
         ).aggregate(value=Max('attempted_at'))['value']
         return bool(last_attempt and last_attempt > timezone.now() - datetime.timedelta(minutes=interval_minutes))
 

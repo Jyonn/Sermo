@@ -1271,3 +1271,15 @@ msgstr "科研动态"
 
 msgid "Open the research inbox to view this update."
 msgstr "打开科研收件箱查看。"
+
+msgid "Work ready for review"
+msgstr "有新成果待验收"
+
+msgid "Submission reviewed"
+msgstr "成果已审阅"
+
+msgid "Submission accepted"
+msgstr "成果已通过验收"
+
+msgid "Revisions requested"
+msgstr "成果需要修改"

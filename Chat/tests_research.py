@@ -129,6 +129,42 @@ class ResearchTests(TestCase):
         self.assertIsNone(ChatMember.objects.get(chat_id=p['chat_id'],user=self.student).submission_role)
         self.assertEqual(SubmissionInvite.objects.get(pk=invite.pk).effective_status,'accepted')
 
+    @patch.object(Chat, '_require_friendship')
+    @patch.object(Chat, '_require_friend_of')
+    def test_research_directory_shows_only_live_personal_invitations(self, *unused):
+        from Chat.models import SubmissionInvite, ResearchProject
+        from django.utils import timezone
+
+        def read(user, path):
+            return self.client.get('/research/' + path, HTTP_AUTHORIZATION='Bearer ' + auth.get_login_token(user)['auth']).json()['body']
+
+        directory = '?desk=1&invitations=1'
+        watch = 'inbox/?watch=1&brief=1'
+        project = self.create()
+        before = read(self.student, watch)
+        self.assertEqual(self.update(project, {'action':'invite', 'user_id':self.student.pk}).status_code, 200)
+        invite = SubmissionInvite.objects.get(chat_id=project['chat_id'])
+        after = read(self.student, watch)
+        self.assertNotEqual(before['change_token'], after['change_token'])
+        self.assertEqual(after['invitations'], 1)
+        self.assertEqual(read(self.student, '?desk=1'), [])
+        listing = read(self.student, directory)
+        self.assertEqual(listing['projects'], [])
+        self.assertEqual(listing['invitations'], [dict(id=invite.id, title=project['title'], inviter=self.owner.name,
+                                                       expires_at=invite.expires_at.timestamp())])
+        self.assertEqual(read(self.other, directory)['invitations'], [])
+        self.assertEqual(read(self.owner, directory)['invitations'], [])
+        row = ResearchProject.objects.filter(pk=project['id'])
+        row.update(status='archived')
+        self.assertEqual(read(self.student, directory)['invitations'], [])
+        row.update(status='active')
+        self.member(project, self.student)
+        self.assertEqual(read(self.student, directory)['invitations'], [])
+        ChatMember.objects.filter(chat_id=project['chat_id'], user=self.student).delete()
+        invite.expires_at = timezone.now()
+        invite.save()
+        self.assertEqual(read(self.student, directory)['invitations'], [])
+
     def test_group_roster_uses_acceptance_order_in_both_details(self):
         from Chat.models import SubmissionInvite, SubmissionMemberRoleChoice
         from Chat.test_compact import decode
@@ -198,6 +234,7 @@ class ResearchTests(TestCase):
         p=self.create();self.member(p,self.student)
         p=self.update(p,{'action':'invite','user_id':self.other.pk}).json()['body']
         self.assertIn(self.other.pk,p['pending_invitee_ids'])
+        self.assertEqual(self.call(self.student, id=p['id']).json()['body']['pending_invitee_ids'], [])
         response=self.update(p,{'action':'transfer','user_id':self.student.pk})
         self.assertEqual(response.status_code,200,response.content)
         invite=SubmissionInvite.objects.get(chat_id=p['chat_id'])

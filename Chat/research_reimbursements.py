@@ -18,8 +18,6 @@ def decimal_amount(raw, maximum):
 
 
 def create_reimbursement(project, actor, body, clean_text):
-    from Chat.models import ResearchEvidence
-    from Message.models import MediaResource, MediaAsset
     start, end = date.fromisoformat(body['start']), date.fromisoformat(body['end'])
     if end < start or start.year < 1900 or end.year > 2099:
         raise ValueError('Invalid reimbursement dates')
@@ -47,12 +45,56 @@ def create_reimbursement(project, actor, body, clean_text):
         result.append(dict(id=str(uuid.uuid4()), title=clean_text(item,'title',160), amount=f'{amount:.2f}', currency=currency, exchange_rate=f'{rate:.2f}', exchange_rate_basis=100, cny_amount=f'{converted:.2f}', payment_id=payment, invoice_id=invoice, other_ids=other, notes=clean_text(item,'notes',4000,False)))
     if total <= 0 or total > 10000000:
         raise ValueError('Invalid total reimbursement amount')
-    media = list(MediaResource.objects.filter(pk__in=evidence,owner=actor,library_active=True,asset__status=MediaAsset.STATUS_READY).select_related('asset'))
-    if len(media) != len(evidence):
-        raise ValueError('Uploaded documents unavailable')
     identifier = str(uuid.uuid4())
     row = dict(id=identifier,user_id=actor.pk,title=clean_text(body,'title',160),start=start.isoformat(),end=end.isoformat(),amount=f'{total:.2f}',currency='CNY',items=result,notes=clean_text(body,'notes',4000,False),evidence=sorted(evidence),status='submitted',created_at=timezone.now().isoformat())
-    for document in media:
-        ResearchEvidence.objects.create(project=project,reimbursement_id=identifier,media=document)
-        document.recalculate_reference_count()
+    attach_evidence(project, actor, row, evidence)
+    row['history'] = []
     return row
+
+
+def attach_evidence(project, actor, row, ids):
+    from Chat.research_resources import retain_documents
+    retain_documents(project, actor, row['id'], ids)
+
+
+def claim_history(row):
+    if 'history' not in row:
+        # Older rows retained only the last decision and the last supplement.
+        events = []
+        if row.get('reviewed_at'):
+            status = 'needs_info' if row['status'] == 'submitted' else row['status']
+            events.append(dict(status=status, at=row['reviewed_at'], user_id=row.get('reviewer_id'), notes=row.get('reviewer_note', '')))
+        if row.get('resubmitted_at'):
+            events.append(dict(status='resubmitted', at=row['resubmitted_at'], user_id=row['user_id']))
+        row['history'] = sorted(events, key=lambda event: event['at'])
+    return row['history']
+
+
+def resubmit_claim(project, actor, row, body, clean_text):
+    notes = clean_text(body, 'notes', 4000, False)
+    ids = body.get('evidence', [])
+    if not isinstance(ids, list) or len(ids) > 6 or any(type(i) is not int or not 0 < i < 2**63 for i in ids):
+        raise ValueError('Uploaded documents unavailable')
+    if not notes and not ids:
+        raise ValueError('Reimbursement unavailable')
+    if len(set(ids)) != len(ids) or set(ids).intersection(row.get('evidence', [])):
+        raise ValueError('Duplicate item documents')
+    history = claim_history(row)
+    if sum(len(event.get('notes', '')) for event in history if event['status'] == 'resubmitted') + len(notes) > 12000:
+        raise ValueError('Notes limit reached')
+    if ids:
+        attach_evidence(project, actor, row, ids)
+        row['evidence'].extend(ids)
+    stamp = timezone.now().isoformat()
+    history.append(dict(status='resubmitted', at=stamp, user_id=actor.pk, notes=notes, evidence=ids))
+    row.update(status='submitted', resubmitted_at=stamp)
+
+
+def review_claim(actor, row, body, clean_text):
+    status = body['status']
+    notes = clean_text(body, 'notes', 2000, status != 'reviewed')
+    if row['status'] == status and row.get('reviewer_note', '') == notes:
+        raise ValueError('Reimbursement unavailable')
+    stamp = timezone.now().isoformat()
+    claim_history(row).append(dict(status=status, at=stamp, user_id=actor.pk, notes=notes))
+    row.update(status=status, reviewer_id=actor.pk, reviewer_note=notes, reviewed_at=stamp)

@@ -17,6 +17,24 @@ class ResearchMeetingTests(fixtures.ChronelleAccountTests):
             'start':'2026-11-01T09:00:00+08:00','end':'2026-11-01T10:00:00+08:00','timezone':'Asia/Shanghai',
             'all_day':False,'members':[self.user.pk,self.other.pk],'group_id':7}
 
+    def test_history_scoped_to_organizer_and_invited_members_before_limit(self):
+        def book(status, members, creator):
+            payload = {**self.meeting(), 'members': members}
+            return str(ResearchMeeting.objects.create(
+                project=self.project, creator=creator, status=status, payload=payload,
+                invitation_id=uuid.uuid4() if status == 'invited' else None,
+            ).pk)
+
+        members = [self.other.pk, self.user.pk]
+        mine = book('unknown', members, self.user)
+        received = book('invited', members, self.other)
+        for status in ['failed', 'unknown', 'pending']:
+            book(status, members, self.other)
+        for _ in range(51):
+            book('invited', [self.other.pk, 888888], self.other)
+        response = self.call(path=f'/research/{self.project.pk}/meetings/')
+        self.assertEqual({item['id'] for item in response.json()['body']}, {mine, received})
+
     @patch('Chat.research_calendar.calendar', return_value=[{'id': 7, 'name': 'Research'}])
     def test_only_active_project_members_with_ready_bindings_are_invitable(self, calendar):
         self.bound()
