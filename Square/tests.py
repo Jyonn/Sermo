@@ -179,6 +179,30 @@ class StatementApiTests(TestCase):
         self.assertEqual(LinkPreview.objects.count(), 1)
 
     @patch.dict('os.environ', {'JUSTONEAPI_TOKEN': 'test-only'})
+    @patch.object(LinkPreview, 'fetch_async')
+    def test_confirmed_social_refresh_returns_shared_job(self, schedule):
+        self.author.is_permanent_vip = True
+        self.author.save(update_fields=['is_permanent_vip'])
+        url = 'https://xhslink.com/o/example'
+        preview = LinkPreview.objects.create(url=url, url_hash=LinkPreview.hash_url(url),
+                                             status=LinkPreviewStatusChoice.FAILED)
+        def refresh(confirmed):
+            with self.captureOnCommitCallbacks(execute=True):
+                response = self.client.post('/messages/external-media-preview/refresh', data=json.dumps({
+                    'preview_id': preview.pk, 'force': True, 'confirmed': confirmed,
+                    'background': True, 'parse_revision': preview.parse_revision,
+                }), content_type='application/json', **self.authorization(self.author))
+            self.assertEqual(response.status_code, 200, response.content)
+            return response.json()['body']
+
+        self.assertEqual(refresh(False)['parse_state'], 'unparsed')
+        schedule.assert_not_called()
+        first = refresh(True)
+        self.assertEqual(first['parse_state'], 'parsing')
+        self.assertEqual(refresh(True)['parse_revision'], first['parse_revision'])
+        schedule.assert_called_once()
+
+    @patch.dict('os.environ', {'JUSTONEAPI_TOKEN': 'test-only'})
     @patch('Message.social_cover.cache_cover', return_value='')
     @patch.object(LinkPreview, 'fetch_preview_data')
     def test_expired_douyin_preview_refreshes_in_place_only_after_confirmation(self, fetch_preview_data, _cover):

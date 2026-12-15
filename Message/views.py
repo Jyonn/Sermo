@@ -587,11 +587,17 @@ class ExternalMediaPreviewView(View):
 
 class ExternalMediaPreviewRefreshView(View):
     @auth.require_user
-    @analyse.json(MessageParams.preview_id, MessageParams.force_refresh, MessageParams.confirmed_parse)
+    @analyse.json(MessageParams.preview_id, MessageParams.force_refresh, MessageParams.confirmed_parse,
+                  MessageParams.background_parse, MessageParams.parse_revision)
     def post(self, request: Request):
+        from Message.providers.justone import JustOneProvider
         link_preview = LinkPreview.objects.filter(id=request.json.preview_id).first()
         if link_preview is None:
             return dict(status='none', supported=False)
+        if (request.json.background_parse and request.json.force_refresh and request.json.confirmed_parse
+                and JustOneProvider.supports(link_preview.url)):
+            link_preview.schedule_social_refresh(request.user, request.json.parse_revision)
+            return dict(link_preview.jsonl(), supported=True, refreshed=False)
         link_preview, refreshed = LinkPreview.refresh_now(
             link_preview.id,
             force=request.json.force_refresh,

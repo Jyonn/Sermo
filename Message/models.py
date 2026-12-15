@@ -199,7 +199,7 @@ class LinkPreview(models.Model):
     MAX_REDIRECTS = 3
     READY_TTL = datetime.timedelta(days=7)
     FAILED_TTL = datetime.timedelta(hours=1)
-    SOCIAL_PARSE_TTL = datetime.timedelta(minutes=3)
+    SOCIAL_PARSE_TTL = datetime.timedelta(minutes=5)
     SOCIAL_PARSE_MARKER = 'social_parsing'
     _FETCHING_IDS = set()
     _FETCHING_LOCK = threading.Lock()
@@ -633,10 +633,29 @@ class LinkPreview(models.Model):
             )
         return preview
 
+    @property
+    def parse_revision(self):
+        return str(int(self.updated_at.timestamp() * 1_000_000)) if self.updated_at else ''
+
+    def schedule_social_refresh(self, requester, revision):
+        from Message.social_quota import configured, eligibility
+        if revision and revision != self.parse_revision:
+            return
+        error = eligibility(requester) if configured() else 'provider_unavailable'
+        if error:
+            self._social_error = error
+            return
+        claim = self.claim_social_parse()
+        if claim:
+            transaction.on_commit(
+                lambda: type(self).fetch_async(self.pk, force=True, requester_id=requester.pk, social_claim=claim),
+                robust=True,
+            )
+
     def claim_social_parse(self, *, initial=False):
         now = timezone.now()
         claim = f'{self.SOCIAL_PARSE_MARKER}:{uuid.uuid4().hex}'
-        candidates = type(self).objects.filter(pk=self.pk).exclude(
+        candidates = type(self).objects.filter(pk=self.pk, updated_at=self.updated_at).exclude(
             error__startswith=self.SOCIAL_PARSE_MARKER, updated_at__gt=now - self.SOCIAL_PARSE_TTL,
         )
         if initial:
@@ -710,13 +729,18 @@ class LinkPreview(models.Model):
                 data = cls.fetch_preview_data(preview.url)
                 if social:
                     from Message.social_cover import cache_cover
+                    media = data['provider_data']
+                    previous = preview.provider_data or {}
+                    if previous.get('video_url') and not media.get('video_url') and not media.get('images'):
+                        raise ValueError('social_media_unavailable')
                     for field in ('title', 'description', 'image_url'):
                         data[field] = data.get(field) or getattr(preview, field)
-                    for field in ('title', 'author', 'description'):
-                        data['provider_data'][field] = data['provider_data'].get(field) or (preview.provider_data or {}).get(field, '')
-                    key = (preview.provider_data or {}).get('cover_key') or cache_cover(data.get('image_url', ''))
+                    for field in ('title', 'author', 'description', 'width', 'height', 'duration_ms'):
+                        if not media.get(field) and previous.get(field):
+                            media[field] = previous[field]
+                    key = previous.get('cover_key') or cache_cover(data.get('image_url', ''))
                     if key:
-                        data['provider_data']['cover_key'] = key
+                        media['cover_key'] = key
             except Exception as err:
                 updates = {'error': str(err)[:255], 'updated_at': timezone.now()}
                 if social:
@@ -752,7 +776,8 @@ class LinkPreview(models.Model):
             preview = cls.objects.get(id=preview_id)
             if preview.status == LinkPreviewStatusChoice.READY and not force:
                 return
-            cls.refresh_now(preview_id, force=force, requester_id=requester_id, initial=initial, social_claim=social_claim)
+            cls.refresh_now(preview_id, force=force, requester_id=requester_id, initial=initial,
+                            confirmed=bool(force and social_claim), social_claim=social_claim)
         finally:
             with cls._FETCHING_LOCK:
                 cls._FETCHING_IDS.discard(preview_id)
@@ -778,13 +803,9 @@ class LinkPreview(models.Model):
         )
         # These live cards store only a reference, including for legacy cached web previews.
         if JustOneProvider.supports(self.url):
-            missing_media = str((self.provider_data or {}).get('provider', '')).endswith('_video') and not (self.provider_data or {}).get('video_url')
-            has_claim = self.error.startswith(self.SOCIAL_PARSE_MARKER)
-            in_progress = bool(has_claim and self.updated_at and self.updated_at > timezone.now() - self.SOCIAL_PARSE_TTL)
-            payload['parsing'] = in_progress
-            payload['parse_error'] = '' if in_progress else getattr(self, '_social_error', '') or ('unavailable' if missing_media or self.status == LinkPreviewStatusChoice.FAILED or self.error else '')
-            payload['requires_parse'] = missing_media or self.status != LinkPreviewStatusChoice.READY or bool(self.error)
-            if self.status == LinkPreviewStatusChoice.PENDING and not in_progress:
+            from Message.social_preview import social_status
+            payload.update(social_status(self, cached=self.status == LinkPreviewStatusChoice.READY, now=timezone.now()))
+            if self.status == LinkPreviewStatusChoice.PENDING and not payload['parsing']:
                 payload['status'] = 'failed'  # A read must not start paid work.
             key = (self.provider_data or {}).get('cover_key')
             if key:

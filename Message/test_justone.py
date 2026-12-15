@@ -9,6 +9,67 @@ from User.models import User
 
 
 class AdapterTests(SimpleTestCase):
+    @patch.dict('os.environ', {'JUSTONEAPI_TOKEN': 'test-only'})
+    @patch('Message.providers.justone.time.sleep')
+    @patch('Message.providers.justone.requests.get')
+    def test_video_retry_is_bounded_and_only_on_explicit_collection_failure(self, get, sleep):
+        get.return_value.json.side_effect = [{'code': 301}, {'code': 0, 'data': ['ok']}, {'code': 302}]
+        self.assertEqual(JustOneProvider.request('xiaohongshu/get-note-detail/v6'), ['ok'])
+        with self.assertRaises(ValueError):
+            JustOneProvider.request('xiaohongshu/get-note-detail/v6')
+        self.assertEqual(get.call_count, 3)
+        sleep.assert_called_once()
+
+    @patch.object(JustOneProvider, 'request')
+    def test_video_variant_without_stream_map(self, request):
+        ident = '6b201316000000000e00037f'
+        request.return_value = [{'note_list': [{'id': ident, 'type': 'video', 'video': {
+            'url_info_list': [{'width': 720, 'height': 1280, 'url': 'https://v.xhscdn.com/v.mp4'}]}}]}]
+        media = JustOneProvider.parse(f'https://www.xiaohongshu.com/explore/{ident}')['provider_data']
+        request.assert_called_once()
+        self.assertEqual(media['video_url'], 'https://v.xhscdn.com/v.mp4')
+
+    @patch.object(JustOneProvider, 'request')
+    @patch('Message.providers.justone.requests.get')
+    def test_rednote_short_link_uses_video_stream_and_only_the_matching_note(self, get, request):
+        ident = '6b201316000000000e00037f'
+        redirect = get.return_value.__enter__.return_value
+        redirect.headers = {'Location': f'https://www.xiaohongshu.com/discovery/item/{ident}?type=video'}
+        redirect.is_redirect = True
+        stream = {'master_url': 'https://invalid.example/video', 'backup_urls': ['https://v.xhscdn.com/clip'],
+                  'width': 720, 'height': 1280, 'duration': 6100}
+        request.return_value = [{'id': 'unrelated'}, {'id': ident, 'type': 'video',
+            'video_info_v2': {'media': {'stream': {'h264': [stream]}},
+                              'image': {'thumbnail': 'https://i.rednotecdn.com/frame'}}}]
+        media = JustOneProvider.parse('https://xhslink.com/o/AFZF3J6bGCz')['provider_data']
+        request.assert_called_once_with('xiaohongshu/get-note-detail/v6', noteId=ident)
+        self.assertFalse(get.call_args.kwargs['allow_redirects'])
+        self.assertEqual(media['video_url'], 'https://v.xhscdn.com/clip')
+        self.assertEqual(media['cover_url'], 'https://i.rednotecdn.com/frame')
+        self.assertEqual((media['width'], media['height'], media['duration_ms']), (720, 1280, 6100))
+
+    @patch.object(JustOneProvider, 'request')
+    def test_rednote_video_metadata_survives_stream_failure(self, request):
+        ident = '6b201316000000000e00037f'
+        request.side_effect = [ValueError('social_provider_failed'), [{'note_list': [
+            {'id': ident, 'title': 'Note', 'type': 'video', 'images_list': [{'url': 'https://i.xhscdn.com/image'}]}]}]]
+        media = JustOneProvider.parse(f'https://www.xiaohongshu.com/explore/{ident}?type=video')['provider_data']
+        self.assertEqual(media['title'], 'Note')
+        self.assertEqual(media['provider'], 'xiaohongshu_video')
+        self.assertFalse(media['video_url'])
+        self.assertNotIn('images', media)
+
+    @patch.object(JustOneProvider, 'request')
+    def test_douyin_gallery_prioritizes_valid_images_over_audio(self, request):
+        ident = '7708301695272389930'
+        request.return_value = {'aweme_detail': {'aweme_id': ident, 'images': [
+            {'url_list': ['https://invalid.example/image', 'https://p.douyinpic.com/one']},
+            {'url_list': ['https://p.byteimg.com/two']}], 'video': {'play_addr': {'url_list': ['https://v.zjcdn.com/audio']}}}}
+        data = JustOneProvider.parse(f'https://www.douyin.com/note/{ident}')['provider_data']
+        self.assertEqual(data['provider'], 'douyin_gallery')
+        self.assertEqual(data['images'], ['https://p.douyinpic.com/one', 'https://p.byteimg.com/two'])
+        self.assertNotIn('video_url', data)
+
     @patch.object(JustOneProvider, 'request')
     def test_douyin_exact_video(self, request):
         request.return_value = {'aweme_detail': {'aweme_id': '7708301695272389930', 'desc': 'Video', 'video': {'play_addr': {'url_list': ['https://v5.zjcdn.com/a.mp4']}}}}
@@ -36,6 +97,55 @@ class AdapterTests(SimpleTestCase):
 
 
 class QuotaTests(TestCase):
+    @patch.dict('os.environ', {'JUSTONEAPI_TOKEN': 'test-only'})
+    @patch.object(LinkPreview, 'fetch_async')
+    def test_background_job_states_deduplicate_and_ignore_stale_confirmation(self, schedule):
+        p = self.preview
+        self.assertEqual(p.jsonl()['parse_state'], 'unparsed')
+        old = p.parse_revision
+        with self.captureOnCommitCallbacks(execute=True):
+            p.schedule_social_refresh(self.vip, old)
+            p.schedule_social_refresh(self.sender, p.parse_revision)
+        self.assertEqual(p.jsonl()['parse_state'], 'parsing')
+        schedule.assert_called_once()
+        self.assertFalse(SocialParseUsage.objects.exists())
+        result = dict(url=p.url, title='A', description='', site_name='抖音', image_url='', favicon_url='',
+                      provider_data={'provider': 'douyin_video', 'video_url': 'https://v.zjcdn.com/a.mp4'})
+        with patch.object(LinkPreview, 'fetch_preview_data', return_value=result):
+            p, done = LinkPreview.refresh_now(p.pk, confirmed=True, **schedule.call_args.kwargs)
+        self.assertTrue(done)
+        self.assertEqual(p.jsonl()['parse_state'], 'ready')
+        with self.captureOnCommitCallbacks(execute=True):
+            p.schedule_social_refresh(self.vip, old)
+        schedule.assert_called_once()
+        self.assertEqual(SocialParseUsage.objects.get(user=self.vip).count, 1)
+        p.provider_data = {'provider': 'douyin_gallery', 'images': [
+            'https://p.douyinpic.com/image?t=1', 'https://p.douyinpic.com/2?x-expires=1700000000']}
+        p.save()
+        self.assertEqual(p.jsonl()['media_expires_at'], 1700000000)
+        self.assertEqual(p.jsonl()['parse_state'], 'expired')
+        with self.captureOnCommitCallbacks(execute=True):
+            p.schedule_social_refresh(self.vip, p.parse_revision)
+        self.assertEqual(p.jsonl()['parse_state'], 'refreshing')
+        self.assertEqual(p.jsonl()['title'], 'A')
+        with patch.object(LinkPreview, 'fetch_preview_data', side_effect=ValueError('failed')):
+            p, done = LinkPreview.refresh_now(p.pk, confirmed=True, **schedule.call_args.kwargs)
+        self.assertFalse(done)
+        self.assertEqual(p.jsonl()['parse_state'], 'expired')
+        self.assertEqual(p.jsonl()['title'], 'A')
+        self.assertEqual(len(p.jsonl()['provider_data']['images']), 2)
+
+    def test_unrelated_query_values_are_not_media_deadlines(self):
+        from Message.social_preview import signed_expiry
+        self.assertIsNone(signed_expiry('https://v.zjcdn.com/a?t=1&x-expires=opaque'))
+        self.assertEqual(signed_expiry('https://v.zjcdn.com/a?expires=1900000000000'), 1900000000)
+
+    def test_expired_claim_does_not_permanently_show_progress(self):
+        self.preview.claim_social_parse()
+        self.preview.updated_at = timezone.now() - datetime.timedelta(minutes=10)
+        self.assertEqual(self.preview.jsonl()['parse_state'], 'unparsed')
+        self.assertFalse(self.preview.jsonl()['parsing'])
+
     def setUp(self):
         from Space.models import Space
         space = Space.objects.create(name='Social', slug='social', email='social@example.test')

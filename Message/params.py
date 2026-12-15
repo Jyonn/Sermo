@@ -65,6 +65,8 @@ class MessageParams(metaclass=Params):
     preview_id = Validator('preview_id').to(int).bool(lambda value: value > 0)
     force_refresh = Validator('force', final_name='force_refresh').to(bool).default(False)
     confirmed_parse = Validator('confirmed', final_name='confirmed_parse').to(bool).default(False)
+    background_parse = Validator('background', final_name='background_parse').to(bool).default(False)
+    parse_revision = Validator('parse_revision').to(str).bool(lambda value: len(value) <= 32).default('')
     live_transcript_receipt = Validator('live_transcript_receipt').to(str).bool(lambda value: len(value) <= 24000).default('')
     chat_id = Validator('chat_id', final_name='chat').to(int).to(Chat.index)
 
