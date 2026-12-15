@@ -10,6 +10,6 @@ POST /messages/external-media-preview/refresh with preview_id, force, confirmed,
 
 On paid resolution, an allowlisted cover URL is downloaded without redirects (3 MiB and 16 megapixel bounds), stripped/re-encoded to a 960px WebP, and saved under its content hash in `frienden/social-covers/` in the existing private Qiniu bucket. Only the stable key is stored; serialization signs a fresh download URL. Failed thumbnail copies retain the upstream cover and never trigger another parse. Existing cached metadata is not silently re-parsed to backfill a cover.
 
-The RedNote v1 response tested on 2026-11-18 exposes some video notes without a video stream. Their metadata is retained, with explicit resolution/source fallback; a cover is never classified as a gallery or native audio used as video. Live Photo still images are usable; live motion playback is not added by this change. RedNote CDN hosts are allowed explicitly.
+Install the pinned pillow-heif wheel for RedNote HEIF covers. Its decoder is used only for the thumbnail conversion. Live Photo still images are usable; live motion playback is not added by this change. RedNote CDN hosts are allowed explicitly.
 
 Apply Message migration 0041 before activating the new backend. Keep existing release directories and service environments. Rollback may retain the additive usage table. Frontend release notes are published only after each static origin is verified.

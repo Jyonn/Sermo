@@ -3,9 +3,21 @@ import hashlib
 import io
 import warnings
 import requests
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 from Message.providers.justone import JustOneProvider
 from utils.qiniu import QINIU_UPLOAD_URL, build_upload_token
+
+
+def _open_cover(data):
+    try:
+        return Image.open(io.BytesIO(data))
+    except UnidentifiedImageError:
+        # Keep HEIF support local to preview thumbnails, including when the
+        # CDN doesn't include a file extension or sends a generic MIME type.
+        if data[4:8] != b'ftyp':
+            raise
+        from pillow_heif import HeifImageFile
+        return HeifImageFile(io.BytesIO(data))
 
 
 def cache_cover(url):
@@ -24,7 +36,7 @@ def cache_cover(url):
                     return ''
         with warnings.catch_warnings():
             warnings.simplefilter('error', Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(data)) as image:
+            with _open_cover(data) as image:
                 if image.width * image.height > 16_000_000:
                     return ''
                 image.thumbnail((960, 960))

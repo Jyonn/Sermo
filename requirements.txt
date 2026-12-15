@@ -2,7 +2,8 @@ nestify
 django
 smartdjango
 requests
-Pillow>=10,<13
+Pillow>=11.1,<13
+pillow-heif==1.8.1
 qiniu>=7.14,<8
 pypinyin
 django-cors-headers
