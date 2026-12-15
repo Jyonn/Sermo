@@ -95,14 +95,15 @@ def _frame_rate(value):
 
 def parse_avinfo(raw):
     streams = raw.get('streams') or []
-    video = next((stream for stream in streams if stream.get('codec_type') == 'video'), {})
+    video = next((stream for stream in streams if stream.get('codec_type') == 'video'
+                  and not _number((stream.get('disposition') or {}).get('attached_pic'), int)), {})
     audio = next((stream for stream in streams if stream.get('codec_type') == 'audio'), {})
     format_info = raw.get('format') or {}
     tags = _tags(format_info, video, audio)
     latitude, longitude = _coordinates(tags)
     width = _number(video.get('width'), int)
     height = _number(video.get('height'), int)
-    if not width or not height:
+    if (width or 0) <= 0 or (height or 0) <= 0:
         raise ValueError('incomplete avinfo video dimensions')
     return dict(
         duration_seconds=_number(format_info.get('duration') or video.get('duration')),
