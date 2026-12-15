@@ -10,6 +10,7 @@ from Friendship.models import Friendship
 from Message.models import MediaAsset, MediaResource, Message, MessageTypeChoice, MessageUserState, OriginalVideoView
 from Message.video_quality import quota_for
 from Space.models import Space
+from Square.models import Statement, StatementMedia, StatementVisibilityChoice
 from User.models import User
 from utils import auth
 
@@ -47,6 +48,41 @@ class VideoQualityTests(TestCase):
         self.assertEqual(response.status_code, 200, response.content)
         self.assertIn('no-store', response['Cache-Control'])
         return response.json()['body']
+
+    def square_video(self):
+        Space.objects.filter(pk=self.sender.space_id).update(group_square_enabled=True)
+        post = Statement.objects.create(space=self.sender.space, user=self.sender,
+                                        visibility=StatementVisibilityChoice.FRIENDS)
+        media = StatementMedia.objects.create(statement=post, media_asset=self.asset)
+        self.url = f'/square/videos/{media.pk}/quality'
+        return post
+
+    def test_square_and_chat_share_view_quota(self):
+        self.grant()
+        self.square_video()
+        response = self.request()
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertIn('no-store', response['Cache-Control'])
+        info = response.json()['body']
+        self.assertEqual(info['quota']['remaining'], 6)
+        self.assertEqual(info['standard_p'], 720)
+        self.assertNotIn('original_url', info)
+        session = uuid.uuid4()
+        self.assertIn('original_url', self.grant(session))
+        self.assertEqual(self.grant(session)['quota']['remaining'], 5)
+        for _ in range(5):
+            self.grant()
+        self.assertNotIn('original_url', self.grant())
+
+    def test_square_requires_visible_post_even_after_listing(self):
+        post = self.square_video()
+        self.assertEqual(self.request().status_code, 200)
+        self.assertNotEqual(self.request(self.outsider).status_code, 200)
+        self.assertNotEqual(self.request(self.outsider, uuid.uuid4()).status_code, 200)
+        Statement.objects.filter(pk=post.pk).update(is_deleted=True)
+        self.assertNotEqual(self.request(session=uuid.uuid4()).status_code, 200)
+        self.sign.assert_not_called()
+        self.assertFalse(OriginalVideoView.objects.exists())
 
     def test_sizes_and_quota_do_not_issue_access(self):
         response = self.request()

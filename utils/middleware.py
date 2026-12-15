@@ -81,7 +81,8 @@ class APIPacker:
         research_calendar = request.path.startswith('/research/') and (
             request.path.endswith('/calendar/') or '/chronelle/' in request.path
         )
-        if request.path.rstrip('/') in private_paths or request.path.startswith('/users/me/chronelle') or research_calendar:
+        square_quality = request.path.startswith('/square/videos/') and request.path.rstrip('/').endswith('/quality')
+        if request.path.rstrip('/') in private_paths or request.path.startswith('/users/me/chronelle') or research_calendar or square_quality:
             response['Cache-Control'] = 'no-store, private'
         if getattr(request, '_varies_on_message_accept', False):
             patch_vary_headers(response, ['Accept'])

@@ -1,10 +1,12 @@
 from django.urls import path
+from Square.video_quality import StatementVideoQualityView
 from Square.views import SquareMedalsView, StatementHistoryView, StatementSyncView
 
 from Square.views import AdminSquareMuteView, AdminStatementView, PinnedStatementView, SquareChatRecordStatementView, SquareQuotaView, SquareStatusView, StatementAuthorMuteView, StatementCalendarView, StatementCommentDetailView, StatementCommentLikeView, StatementCommentView, StatementDetailView, StatementEmoticonView, StatementLikeView, StatementLocationView, StatementMediaThumbnailView, StatementMediaView, StatementNearbyLocationView, StatementPinView, StatementUploadView, StatementView
 
 
 urlpatterns = [
+    path('videos/<int:media_id>/quality', StatementVideoQualityView.as_view(), name='square video quality'),
     path('medals', SquareMedalsView.as_view(), name='square medals'),
     path('quota', SquareQuotaView.as_view(), name='square quota'),
     path('status', SquareStatusView.as_view(), name='square status'),

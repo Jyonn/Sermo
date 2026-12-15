@@ -1,4 +1,4 @@
-"""Chat playback. Listing the renditions never issues a URL or consumes a view."""
+"""Chat and Square playback. Listing the renditions never issues a URL or consumes a view."""
 import datetime
 import uuid
 from zoneinfo import ZoneInfo
@@ -68,47 +68,53 @@ def _renditions(asset, user, now):
     return info, original
 
 
+def video_renditions(asset, user):
+    return _renditions(asset, user, timezone.now())[0]
+
+
+@transaction.atomic
+def grant_original(request, resolve_asset):
+    try:
+        session = uuid.UUID(request.json.session_id)
+    except (ValueError, TypeError):
+        raise MessageErrors.PAYLOAD_INVALID
+    # All devices serialize on the same user, including the first view
+    # of a new week. Re-read access and VIP status after taking the lock.
+    user = User.objects.select_for_update().get(pk=request.user.pk)
+    asset = resolve_asset(user)
+    now = timezone.now()
+    info, original = _renditions(asset, user, now)
+    if not original:
+        return info
+    until = now + SESSION_LIFETIME
+    if not user.is_permanent_vip:
+        key = dict(user=user, week=_week(now), session_id=session)
+        previous = OriginalVideoView.objects.filter(**key).first()
+        if previous:
+            if previous.asset_id != asset.pk:
+                raise MessageErrors.PAYLOAD_INVALID
+            until = previous.created_at + SESSION_LIFETIME
+        elif not info['quota']['remaining']:
+            return info
+        else:
+            OriginalVideoView.objects.create(**key, asset=asset)
+            info['quota'] = quota_for(user, now)
+    deadline = min(until.timestamp(), info['original_expires_at'] or until.timestamp())
+    seconds = int(deadline - now.timestamp())
+    if seconds <= 0:
+        return dict(info, session_expired=True)
+    uri = sign_private_download_url(original, expire_seconds=seconds)
+    return dict(info, original_url=uri, valid_until=deadline)
+
+
 class VideoQualityView(View):
     @auth.require_user
     @analyse.query(MessageParams.message_id)
     def get(self, request):
-        asset = _video(request.query.message, request.user)
-        return _renditions(asset, request.user, timezone.now())[0]
+        return video_renditions(_video(request.query.message, request.user), request.user)
 
     @auth.require_user
     @analyse.query(MessageParams.message_id)
     @analyse.json(MessageParams.playback_session)
-    @transaction.atomic
     def post(self, request):
-        try:
-            session = uuid.UUID(request.json.session_id)
-        except (ValueError, TypeError):
-            raise MessageErrors.PAYLOAD_INVALID
-        # All devices serialize on the same user, including the first view
-        # of a new week. Re-read access and VIP status after taking the lock.
-        user = User.objects.select_for_update().get(pk=request.user.pk)
-        message = Message.index(request.query.message.pk)
-        asset = _video(message, user)
-        now = timezone.now()
-        info, original = _renditions(asset, user, now)
-        if not original:
-            return info
-        until = now + SESSION_LIFETIME
-        if not user.is_permanent_vip:
-            key = dict(user=user, week=_week(now), session_id=session)
-            previous = OriginalVideoView.objects.filter(**key).first()
-            if previous:
-                if previous.asset_id != asset.pk:
-                    raise MessageErrors.PAYLOAD_INVALID
-                until = previous.created_at + SESSION_LIFETIME
-            elif not info['quota']['remaining']:
-                return info
-            else:
-                OriginalVideoView.objects.create(**key, asset=asset)
-                info['quota'] = quota_for(user, now)
-        deadline = min(until.timestamp(), info['original_expires_at'] or until.timestamp())
-        seconds = int(deadline - now.timestamp())
-        if seconds <= 0:
-            return dict(info, session_expired=True)
-        uri = sign_private_download_url(original, expire_seconds=seconds)
-        return dict(info, original_url=uri, valid_until=deadline)
+        return grant_original(request, lambda user: _video(Message.index(request.query.message.pk), user))
