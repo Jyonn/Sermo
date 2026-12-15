@@ -2,7 +2,7 @@ from django.views import View
 
 from AccessPolicy.engine import evaluate_expression
 from Chat import voice
-from Message import social_quota
+from Message import social_quota, video_quality
 from Message.models import MediaResource
 from Square.models import SquareMute
 from Square.quota import quota_for_user
@@ -80,6 +80,7 @@ def personal_permissions(user):
         account=dict(user_id=user.id, space_id=space.id, space_name=space.name,
                      level=user.effective_growth_level(), vip=bool(user.is_permanent_vip)),
         chat=dict(enabled=bool(space.chat_enabled), voice=voice.personal_quota(user), storage=MediaResource.quota_for(user),
+                  original_video=video_quality.quota_for(user),
                   send=chat_send, group=chat_group,
                   download_voice=capability_status(user, 'chat.message.download.audio', chat_reason)),
         square=dict(enabled=bool(square_enabled), quota=square_quota,

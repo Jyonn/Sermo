@@ -689,7 +689,7 @@ class MessageBlobView(View):
         if asset.raw_metadata.get('bgm_public'):
             return self._redirect(asset.source_uri)
         from Message.media_delivery import media_delivery_response
-        return media_delivery_response(asset, download=request.path.endswith('/download'))
+        return media_delivery_response(asset, download=request.path.endswith('/download'), chat=True)
 
 
 class MessageBlobThumbnailView(View):

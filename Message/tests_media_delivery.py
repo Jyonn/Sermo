@@ -16,7 +16,7 @@ class MediaDeliveryTests(SimpleTestCase):
     def test_ready_download_uses_processed_video(self, _):
         asset=MediaAsset(kind=MediaAsset.KIND_VIDEO,source_uri='https://media.example/processed.mp4',original_uri='https://media.example/original.mov',transcode_status=MediaAsset.TRANSCODE_READY)
         self.assertEqual(media_delivery_response(asset,download=True)['Location'],asset.source_uri)
-    @patch('utils.qiniu.sign_private_processed_url', side_effect=lambda uri, operation: (uri, operation))
+    @patch('utils.qiniu.sign_private_processed_url', side_effect=lambda uri, operation, **kwargs: (uri, operation))
     def test_photo_display_is_bounded_webp(self, _):
         uri, operation=build_message_image_display_uri('https://media.example/image.png','image/png')
         self.assertIn('/w/1920/h/1920/',operation);self.assertIn('/format/webp',operation)

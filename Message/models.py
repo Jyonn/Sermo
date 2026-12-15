@@ -151,6 +151,18 @@ class SocialParseUsage(models.Model):
         unique_together = [('user', 'week')]
 
 
+class OriginalVideoView(models.Model):
+    """One metered playback session, independent of HTTP range requests."""
+    user = models.ForeignKey(User, on_delete=models.CASCADE)
+    week = models.DateField()
+    session_id = models.UUIDField()
+    asset = models.ForeignKey('MediaAsset', on_delete=models.SET_NULL, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = [('user', 'week', 'session_id')]
+
+
 class LinkPreview(models.Model):
     URL_RE = re.compile(r'https?://[^\s<>"\'，。！？、；：）】》]+', re.IGNORECASE)
     HTTP_CHARSET_RE = re.compile(r'charset=["\']?([^;"\']+)', re.IGNORECASE)

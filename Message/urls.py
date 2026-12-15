@@ -1,5 +1,6 @@
 from django.urls import path
 from Message.views import MessageCopyView
+from Message.video_quality import VideoQualityView
 
 from Message.views import ExternalMediaPreviewRefreshView, ExternalMediaPreviewView, MessageView, MessageAudioTranscriptView, MessageBatchView, MessageClearView, MessageEventSyncBaselineView, MessageEventSyncView, MessageForwardView, MessageHistoryRecoveryView, MessageReconcileView, MessageSearchCalendarView, MessageSearchView, MessageUploadView, MessageBlobView, MessageBlobThumbnailView, MessageMediaMetadataView, MessageLinkPreviewView, MessageResourceFinalizeView, MessageResourceView, PinnedMessageView
 
@@ -27,6 +28,7 @@ urlpatterns = [
     path('resources', MessageResourceView.as_view(), name='message resources'),
     path('resources/finalize', MessageResourceFinalizeView.as_view(), name='message resource finalize'),
     path('media-metadata', MessageMediaMetadataView.as_view(), name='message media metadata'),
+    path('video-quality', VideoQualityView.as_view(), name='message video quality'),
     path('sync-v2/baseline', MessageEventSyncBaselineView.as_view(), name='message event sync baseline'),
     path('sync-v2', MessageEventSyncView.as_view(), name='message event sync'),
     path('pins', PinnedMessageView.as_view(), name='pinned messages'),
