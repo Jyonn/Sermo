@@ -101,7 +101,7 @@ def friend_mode(audiences, policy, group_id):
     return policy['default'] or effective(audiences, 'friends', group_id)
 
 
-def projection(owner, viewer, group_ids, *, preview_tier=None, expected_subject=None):
+def projection(owner, viewer, group_ids, *, preview_tier=None, preview_friend_id=None, expected_subject=None):
     from User.models import ChronelleAccount
     from User.chronelle_account import unpack
     pref = ResearchCalendarPreference.objects.filter(user=owner).first()
@@ -116,12 +116,20 @@ def projection(owner, viewer, group_ids, *, preview_tier=None, expected_subject=
     tier = 'strangers'
     audiences = modes(pref)
     exception = None
-    if viewer and viewer.pk != owner.pk and viewer.space_id == owner.space_id and friend_relation(owner, viewer.pk).exists():
-        tier = 'friends'
-        exception = friend_overrides(pref).get(str(viewer.pk))
-    if preview_tier in TIERS and viewer and viewer.pk == owner.pk:
+    friend_id = None
+    self_preview = viewer and viewer.pk == owner.pk and preview_tier in TIERS
+    if self_preview:
         tier = preview_tier
+        if tier == 'friends':
+            friend_id = preview_friend_id
+    elif viewer and viewer.pk != owner.pk and viewer.space_id == owner.space_id:
+        friend_id = viewer.pk
+    if friend_id and friend_relation(owner, friend_id).exists():
+        tier = 'friends'
+        exception = friend_overrides(pref).get(str(friend_id))
     result = {'detail': [], 'busy': []}
+    if self_preview and exception:
+        result['preview_friend_id'] = friend_id
     for group_id in group_ids:
         mode = friend_mode(audiences, exception, group_id) if exception else effective(audiences, tier, group_id)
         if mode in result:

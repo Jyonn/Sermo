@@ -31,6 +31,13 @@ class ChronelleProfileView(View):
             audience = request.GET.get('audience')
             if audience and (owner.pk != request.user.pk or audience not in ('friend','stranger')):
                 return fail('invalid_audience',403)
+            preview_friend_id = request.GET.get('preview_friend_id')
+            if preview_friend_id is not None:
+                if (audience != 'friend' or not preview_friend_id.isascii() or not preview_friend_id.isdecimal()
+                        or len(preview_friend_id) > 19 or not 0 < int(preview_friend_id) < 2**63
+                        or int(preview_friend_id) == owner.pk):
+                    return fail('invalid_audience', 403)
+                preview_friend_id = int(preview_friend_id)
             start,end = (parse_datetime(request.GET.get(key,'')) for key in ('start','end'))
             if not start or not end or timezone.is_naive(start) or timezone.is_naive(end) or not 0 < (end-start).total_seconds() <= 35*86400:
                 return fail('invalid_date_range',400)
@@ -44,9 +51,10 @@ class ChronelleProfileView(View):
             personal_view = owner.pk == request.user.pk and not audience
             policy = {'detail':list(groups),'busy':[]} if personal_view else projection(
                 owner,request.user,groups,preview_tier={'friend':'friends','stranger':'strangers'}.get(audience),
-                expected_subject=binding['subject'])
+                preview_friend_id=preview_friend_id, expected_subject=binding['subject'])
+            preview = {'preview_friend_id': policy['preview_friend_id']} if 'preview_friend_id' in policy else {}
             if not policy['detail'] and not policy['busy']:
-                return {'status':'hidden','events':[],'availability':'unknown'}
+                return {'status':'hidden','events':[],'availability':'unknown', **preview}
             status = remote(base,'/api/oauth/introspect/',body={'subject':binding['subject']})
             grant = status.get('grant',{})
             if status.get('active') is not True or grant.get('id') != binding['binding_id'] or grant.get('authorization_type') != 'account_binding':
@@ -65,7 +73,7 @@ class ChronelleProfileView(View):
             result = remote(base,'/api/oauth/display/events/',method='GET',token=token,origin=origin,
                 params={'start':start.isoformat(),'end':end.isoformat()})
             fields = detail_fields(None) if personal_view else shared_detail_fields(owner, binding['subject'])
-            return {'status': 'active', **project_events(result, fields)}
+            return {'status': 'active', **project_events(result, fields), **preview}
         except BindingFailure as error:
             return fail(error.code,error.status)
         except (ValueError,TypeError,KeyError):

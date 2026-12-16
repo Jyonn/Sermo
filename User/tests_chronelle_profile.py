@@ -74,7 +74,49 @@ class ChronelleProfileTests(TestCase):
             overrides={'version': 2, 'audiences': defaults('detail'),
                        'friend_overrides': {str(self.other.pk): {'default': 'hidden', 'overrides': {}}}})
         self.assertEqual(self.profile(self.other).json()['body'], {'status': 'hidden', 'events': [], 'availability': 'unknown'})
+        self.assertEqual(self.profile(audience='friend', preview_friend_id=self.other.pk).json()['body'], {
+            'status': 'hidden', 'events': [], 'availability': 'unknown', 'preview_friend_id': self.other.pk})
         remote.assert_not_called()
+
+    @patch('User.chronelle_profile.calendar', return_value=[{'id': 7}, {'id': 8}, {'id': 9}])
+    @patch('User.chronelle_profile.remote')
+    def test_direct_preview_matches_actual_friend_but_keeps_owner_credentials(self, remote, _):
+        _, value = self.bound()
+        relation = Friendship.objects.create(space=self.space, user_low=self.user, user_high=self.other, status=1)
+        policy = defaults('hidden')
+        policy['friends']['default'] = 'busy'
+        pref = ResearchCalendarPreference.objects.create(user=self.user, binding_subject=value['binding']['subject'],
+            overrides={'version': 2, 'audiences': policy, 'detail_fields': {'location': False, 'description': True},
+                       'friend_overrides': {str(self.other.pk): {'default': None, 'overrides': {'7': 'detail', '9': 'hidden'}}}})
+        remote.side_effect = self.provider(value, [{'start': '2026-10-29T10:00:00Z', 'end': '2026-10-29T11:00:00Z',
+            'visibility': 'details', 'title': 'Research', 'location': 'Lab', 'description': 'Note'}])
+        actual = self.profile(self.other).json()['body']
+        visible = (self.claims['detail_group_ids'], self.claims['busy_group_ids'])
+        self.assertEqual(visible, ([7], [8]))
+        params = {'audience': 'friend', 'preview_friend_id': self.other.pk}
+        preview = self.profile(**params).json()['body']
+        self.assertEqual(preview, {**actual, 'preview_friend_id': self.other.pk})
+        self.assertEqual(preview['events'][0]['location'], '')
+        self.assertEqual(self.claims['viewer_ref'], f'frienden:{self.user.pk}')
+        self.assertEqual((self.claims['detail_group_ids'], self.claims['busy_group_ids']), visible)
+        self.assertEqual(self.profile(audience='stranger').json()['body']['status'], 'hidden')
+        self.assertNotIn('preview_friend_id', self.profile(audience='friend').json()['body'])
+        self.assertCountEqual(self.claims['busy_group_ids'], [7, 8, 9])
+        relation.delete()
+        self.assertNotIn('preview_friend_id', self.profile(**params).json()['body'])
+        self.assertCountEqual(self.claims['busy_group_ids'], [7, 8, 9])
+        Friendship.objects.create(space=self.space, user_low=self.user, user_high=self.other, status=1)
+        pref.overrides['friend_overrides'] = {}
+        pref.save(update_fields=['overrides'])
+        self.assertNotIn('preview_friend_id', self.profile(**params).json()['body'])
+        self.assertCountEqual(self.claims['busy_group_ids'], [7, 8, 9])
+
+    def test_friend_preview_only_allowed_for_own_friend_audience(self):
+        for params in ({}, {'audience': 'stranger'}):
+            self.assertEqual(self.profile(preview_friend_id=self.other.pk, **params).status_code, 403)
+        self.assertEqual(self.profile(self.other, audience='friend', preview_friend_id=self.other.pk).status_code, 403)
+        for invalid in ('', 'abc', -1, 0, self.user.pk, 2**63):
+            self.assertEqual(self.profile(audience='friend', preview_friend_id=invalid).status_code, 403)
 
     @patch('User.chronelle_profile.calendar',return_value=[{'id':7,'name':'Private'}])
     @patch('User.chronelle_profile.remote')
