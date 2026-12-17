@@ -1082,6 +1082,19 @@ class StatementApiTests(TestCase):
 
         self.assertEqual(response.status_code, 400, response.content)
 
+    @patch('Message.image_metadata.search_places_by_keyword')
+    def test_place_search_without_gps_needs_a_keyword(self, search):
+        search.return_value = [{'name': '杭州东站', 'distance': None}]
+        def query(keyword):
+            return self.client.post('/square/location/nearby', data=json.dumps({'keyword': keyword}),
+                                    content_type='application/json', **self.authorization(self.author))
+        self.assertEqual(query('  ').status_code, 400)
+        search.assert_not_called()
+        result = query(' 杭州东站 ')
+        self.assertEqual(result.status_code, 200, result.content)
+        self.assertEqual(result.json()['body'], {'sort': 'relevance', 'radius': None, 'places': search.return_value})
+        search.assert_called_once_with('杭州东站')
+
     @patch('Message.image_metadata.search_nearby_places')
     def test_nearby_location_search_returns_distance_sorted_places(self, search):
         search.return_value = [{

@@ -167,20 +167,32 @@ def _reverse_geocode_amap(latitude: float, longitude: float):
 
 
 def search_nearby_places(latitude: float, longitude: float, keyword='', radius=5000):
+    return _search_amap_places(Globals.AMAP_PLACE_AROUND_URL, keyword, {
+        'location': f'{longitude},{latitude}',
+        'radius': max(100, min(50000, int(radius))),
+        'sortrule': 'distance',
+    })
+
+
+def search_places_by_keyword(keyword):
+    if not str(keyword or '').strip():
+        raise ValueError('A place name is required')
+    return _search_amap_places('https://restapi.amap.com/v5/place/text', keyword, {})
+
+
+def _search_amap_places(url, keyword, area):
     if not Globals.AMAP_WEBSERVICE_KEY:
         raise RuntimeError('Amap Web Service key is not configured')
     params = {
         'key': Globals.AMAP_WEBSERVICE_KEY,
-        'location': f'{longitude},{latitude}',
-        'radius': max(100, min(50000, int(radius))),
-        'sortrule': 'distance',
+        **area,
         'page_size': 20,
         'page_num': 1,
         'show_fields': 'business',
     }
     if str(keyword or '').strip():
         params['keywords'] = str(keyword).strip()[:80]
-    response = requests.get(Globals.AMAP_PLACE_AROUND_URL, params=params, timeout=8)
+    response = requests.get(url, params=params, timeout=8)
     response.raise_for_status()
     payload = response.json()
     if str(payload.get('status')) != '1':
@@ -191,6 +203,8 @@ def search_nearby_places(latitude: float, longitude: float, keyword='', radius=5
             poi_longitude, poi_latitude = (float(value) for value in str(poi.get('location') or '').split(',', 1))
         except (TypeError, ValueError):
             continue
+        if not (-90 <= poi_latitude <= 90 and -180 <= poi_longitude <= 180):
+            continue
         business = poi.get('business') if isinstance(poi.get('business'), dict) else {}
         address_parts = [poi.get('pname'), poi.get('cityname'), poi.get('adname'), poi.get('address')]
         address = ''.join(str(value) for value in address_parts if isinstance(value, str) and value)
@@ -200,7 +214,7 @@ def search_nearby_places(latitude: float, longitude: float, keyword='', radius=5
             'address': address[:255],
             'latitude': poi_latitude,
             'longitude': poi_longitude,
-            'distance': max(0, int(float(poi.get('distance') or 0))),
+            'distance': max(0, int(float(poi.get('distance') or 0))) if area else None,
             'type': str(poi.get('type') or '').split(';')[0][:80],
             'business_area': str(business.get('business_area') or '')[:80],
         })

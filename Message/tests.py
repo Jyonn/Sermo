@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 
 from django.test import SimpleTestCase, TestCase
 
-from Message.image_metadata import _reverse_geocode_opencage, parse_exposure, parse_image_info, reverse_geocode, search_nearby_places
+from Message.image_metadata import _reverse_geocode_opencage, parse_exposure, parse_image_info, reverse_geocode, search_nearby_places, search_places_by_keyword
 from Message.video_metadata import parse_avinfo
 from Message.models import MediaAsset, Message, MessageTypeChoice
 from utils.qiniu import QINIU_UPLOAD_URL, build_message_media_key, build_upload_token, validate_message_media_key, validate_message_media_size
@@ -43,6 +43,22 @@ class MessageFileUploadTests(SimpleTestCase):
 
 
 class ImageMetadataTests(SimpleTestCase):
+    @patch('Message.image_metadata.requests.get')
+    def test_place_name_search_does_not_fabricate_coordinates_or_distance(self, get):
+        get.return_value.json.return_value = {'status': '1', 'pois': [
+            {'name': 'invalid', 'location': 'nan,0'},
+            {'name': '杭州东站', 'location': '120.21,30.29', 'distance': []},
+        ]}
+        with patch.object(Globals, 'AMAP_WEBSERVICE_KEY', 'fixture', create=True):
+            places = search_places_by_keyword(' 杭州东站 ')
+        self.assertEqual(get.call_args.args[0], 'https://restapi.amap.com/v5/place/text')
+        params = get.call_args.kwargs['params']
+        self.assertEqual(params['keywords'], '杭州东站')
+        self.assertFalse({'location', 'radius', 'sortrule'} & params.keys())
+        self.assertEqual(len(places), 1)
+        self.assertEqual(places[0]['latitude'], 30.29)
+        self.assertIsNone(places[0]['distance'])
+
     def test_exposure_supports_rationals_and_existing_raw_metadata(self):
         raw = {'FocalLength': {'val': '65/1'}, 'FNumber': {'val': '56/10'},
                'ExposureTime': {'val': '1/400'}, 'ISOSpeedRatings': {'val': '125'}}

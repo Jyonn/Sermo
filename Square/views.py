@@ -58,9 +58,13 @@ class StatementNearbyLocationView(View):
     @analyse.json(SquareParams.location, SquareParams.location_keyword, SquareParams.location_radius)
     def post(self, request: Request):
         location = raw(request.json.location)
-        if location is None:
+        if location is None and not request.json.location_keyword:
             raise SquareErrors.LOCATION_INVALID
         try:
+            if location is None:
+                from Message.image_metadata import search_places_by_keyword
+                places = search_places_by_keyword(request.json.location_keyword)
+                return {'places': places, 'sort': 'relevance', 'radius': None}
             from Message.image_metadata import search_nearby_places
             places = search_nearby_places(
                 location['latitude'], location['longitude'],
