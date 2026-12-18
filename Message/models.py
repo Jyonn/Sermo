@@ -863,6 +863,7 @@ class Message(models.Model):
         related_name='replies',
     )
     client_message_id = models.CharField(max_length=64, null=True, blank=True)
+    reply_excerpt = models.JSONField(null=True, blank=True)
     submission_round = models.PositiveIntegerField(null=True, blank=True, db_index=True)
     submission_visible_at = models.DateTimeField(null=True, blank=True, db_index=True)
 
@@ -943,7 +944,7 @@ class Message(models.Model):
 
     @classmethod
     @transaction.atomic
-    def create(cls, chat: Chat, user: User, message_type, content, reply_to=None, client_message_id=None, mention_user_ids=None, media_resource=None, *, flash_image=False, is_anonymous=False, anonymous_token=''):
+    def create(cls, chat: Chat, user: User, message_type, content, reply_to=None, client_message_id=None, mention_user_ids=None, media_resource=None, *, flash_image=False, is_anonymous=False, anonymous_token='', excerpt=None):
         if message_type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.FORWARD_BUNDLE, MessageTypeChoice.OFFICIAL_NOTICE, MessageTypeChoice.SUBMISSION_INVITE, MessageTypeChoice.VOICE_CALL, MessageTypeChoice.CHRONELLE_INVITE, MessageTypeChoice.WEATHER_CITY_REQUEST):
             raise MessageErrors.SYSTEM_MESSAGE_FORBIDDEN
         if message_type == MessageTypeChoice.FLASH_IMAGE and (not flash_image or media_resource is not None):
@@ -997,6 +998,11 @@ class Message(models.Model):
                 if existing is not None:
                     existing._was_created = False
                     return existing
+            reply_excerpt = None
+            if excerpt is not None:
+                if reply_to is None:
+                    raise MessageErrors.REPLY_TARGET_INVALID
+                reply_excerpt = reply_to.verify_excerpt(excerpt)
             if media_resource is not None:
                 expected_kind = cls.MEDIA_KIND_BY_TYPE.get(message_type)
                 if (
@@ -1085,6 +1091,7 @@ class Message(models.Model):
                         content=normalized_content,
                         media_resource=media_resource,
                         reply_to=reply_to,
+                        reply_excerpt=reply_excerpt,
                         client_message_id=normalized_client_id,
                         submission_round=chat.submission_record.current_round if chat.submission else None,
                     )
@@ -1258,7 +1265,7 @@ class Message(models.Model):
         cls.create_invitation_response(target, actor, kind, outcome)
 
     @classmethod
-    def forward_individual(cls, source, chat: Chat, user: User):
+    def forward_individual(cls, source, chat: Chat, user: User, *, excerpt_text=None):
         chat.require_user_message_allowed(user)
         if source.type == MessageTypeChoice.AUDIO and source.user_id != user.pk:
             raise MessageErrors.FORWARD_AUDIO_BUNDLE_ONLY
@@ -1282,7 +1289,7 @@ class Message(models.Model):
                 chat=chat,
                 user=user,
                 type=source.type,
-                content=source.content,
+                content=source.content if excerpt_text is None else excerpt_text,
                 media_resource=source.media_resource.clone_for(user) if source.media_resource_id else None,
             )
             decorate_message(message, preference, forwarded_source=source)
@@ -2072,6 +2079,28 @@ class Message(models.Model):
     def _dictify_content(self):
         return self.preview_text()
 
+    def excerpt_body(self):
+        """Match LinkedMessageText: resolve mentions and omit the separate preview URL."""
+        text = self.readable_text()
+        first = LinkPreview.URL_RE.search(text)
+        if not first:
+            return text
+        def clean(match):
+            return match.group().rstrip(LinkPreview.TRAILING_PUNCTUATION)
+        hidden = clean(first)
+        return LinkPreview.URL_RE.sub(lambda match: '' if clean(match) == hidden else clean(match), text)
+
+    def verify_excerpt(self, excerpt):
+        if self.type != MessageTypeChoice.TEXT or self.is_deleted:
+            raise MessageErrors.PAYLOAD_INVALID
+        offset, text = excerpt.get('offset'), excerpt.get('text')
+        if type(offset) is not int or offset < 0 or not isinstance(text, str) or not text.strip():
+            raise MessageErrors.PAYLOAD_INVALID
+        body = self.excerpt_body()
+        if body[offset:offset + len(text)] != text:
+            raise MessageErrors.PAYLOAD_INVALID
+        return dict(offset=offset, text=text)
+
     def _reply_to_payload(self, request: HttpRequest = None):
         if self.reply_to_id is None:
             return None
@@ -2085,13 +2114,20 @@ class Message(models.Model):
                 content='消息不可见',
                 is_deleted=True,
             )
-        return dict(
+        result = dict(
             message_id=reply_to.id,
             user=reply_to._dictify_user() if reply_to.is_anonymous else reply_to.user.tiny_json(),
             type=reply_to.type,
             content='消息已删除' if reply_to.is_deleted else reply_to.preview_text(),
             is_deleted=reply_to.is_deleted,
         )
+        if self.reply_excerpt and not reply_to.is_deleted:
+            body = reply_to.excerpt_body()
+            start, text = self.reply_excerpt['offset'], self.reply_excerpt['text']
+            result['content'] = text
+            if body[start:start + len(text)] == text:
+                result['excerpt'] = dict(offset=start, before=body[:start][-24:], after=body[start + len(text):][:24])
+        return result
 
     def source_media_uri(self):
         if self.type not in self.MEDIA_KIND_BY_TYPE:

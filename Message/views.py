@@ -84,6 +84,7 @@ class MessageView(View):
         MessageParams.content,
         MessageParams.type,
         MessageParams.reply_to_message_id,
+        MessageParams.excerpt,
         MessageParams.client_message_id,
         MessageParams.mention_user_ids,
         MessageParams.resource_id,
@@ -110,6 +111,7 @@ class MessageView(View):
                 message_type=request.json.type,
                 content=request.json.content,
                 reply_to=request.json.reply_to,
+                excerpt=request.json().get('excerpt'),
                 client_message_id=request.json.client_message_id,
                 mention_user_ids=request.json.mention_user_ids,
                 media_resource=media_resource,
@@ -259,7 +261,7 @@ class MessageBatchView(View):
 
 class MessageForwardView(View):
     @auth.require_user
-    @analyse.json(MessageParams.message_ids, MessageParams.target_chat_ids, MessageParams.forward_mode)
+    @analyse.json(MessageParams.message_ids, MessageParams.target_chat_ids, MessageParams.forward_mode, MessageParams.excerpt)
     def post(self, request: Request):
         request.user.space.require_chat_enabled()
         message_ids = list(request.json.message_ids)
@@ -274,6 +276,9 @@ class MessageForwardView(View):
         source_chat_ids = {message.chat_id for message in source_messages}
         if len(source_chat_ids) != 1:
             raise MessageErrors.FORWARD_TARGET_INVALID
+        # Direct-chat visibility filters assume membership has already been checked.
+        if not source_messages[0].chat.has_active_member(request.user):
+            raise MessageErrors.NOT_A_MEMBER
         allowed_types = {
             MessageTypeChoice.TEXT, MessageTypeChoice.IMAGE, MessageTypeChoice.FILE,
             MessageTypeChoice.VIDEO, MessageTypeChoice.AUDIO, MessageTypeChoice.LOCATION,
@@ -291,6 +296,17 @@ class MessageForwardView(View):
             if message.type in (15, 16, 17, 18):
                 from Message.shared_references import payload
                 payload(message.type, Message._parse_payload(message.content), request.user, require_access=True)
+        excerpt_text = None
+        excerpt = request.json().get('excerpt')
+        if request.json.forward_mode == 'excerpt':
+            if len(source_messages) != 1 or not excerpt:
+                raise MessageErrors.PAYLOAD_INVALID
+            request.user.require_capability('chat.message.send.text')
+            excerpt_text = source_messages[0].verify_excerpt(excerpt)['text']
+            if len(excerpt_text) > Message.vldt.MAX_CONTENT_LENGTH:
+                raise MessageErrors.CONTENT_TOO_LONG
+        elif excerpt is not None:
+            raise MessageErrors.PAYLOAD_INVALID
         if request.json.forward_mode == 'individual' and any(
             message.type == MessageTypeChoice.AUDIO and message.user_id != request.user.pk for message in source_messages
         ):
@@ -306,6 +322,8 @@ class MessageForwardView(View):
         for target in targets:
             if not target.has_active_member(request.user):
                 raise MessageErrors.NOT_A_MEMBER
+            if excerpt_text is not None:
+                check_user_text(request, excerpt_text, ContentSafetyScene.FORUM if target.submission else ContentSafetyScene.COMMENT)
             if target.submission:
                 target.submission_record.require_send_allowed(request.user)
             if target.group:
@@ -319,7 +337,8 @@ class MessageForwardView(View):
                 if bundle is not None:
                     created.append(Message.forward_bundle_message(bundle, target, request.user))
                 else:
-                    created.extend(Message.forward_individual(source, target, request.user) for source in source_messages)
+                    created.extend(Message.forward_individual(source, target, request.user, excerpt_text=excerpt_text)
+                                   for source in source_messages)
             for message in created:
                 NotificationEvent.emit_message_notifications(message, actor=request.user)
         return dict(messages=[dict(chat_id=message.chat_id, message=message.jsonl(request=request)) for message in created])

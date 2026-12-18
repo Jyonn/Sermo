@@ -30,17 +30,64 @@ class MessageForwardingTests(TestCase):
     def authorization(self):
         return dict(HTTP_AUTHORIZATION=f"Bearer {auth.get_login_token(self.user)['auth']}")
 
-    def post_forward(self, message_ids, mode):
+    def post_forward(self, message_ids, mode, **extra):
         return self.client.post(
             '/messages/forward',
             data=json.dumps({
                 'message_ids': message_ids,
                 'target_chat_ids': [self.target_chat.id],
                 'mode': mode,
+                **extra,
             }),
             content_type='application/json',
             **self.authorization(),
         )
+
+    def test_excerpt_forward_is_plain_text_only_and_must_match_visible_source(self):
+        source = Message.objects.create(chat=self.source_chat, user=self.peer, type=MessageTypeChoice.TEXT,
+                                        content='前👋文 https://example.org 目标文字 结尾')
+        part = dict(offset=4, text=' 目标文字 ')
+        for mode, data in [('bundle', part), ('individual', part), ('excerpt', None),
+                           ('excerpt', dict(offset=0, text='冒充原话')), ('excerpt', dict(offset=-1, text='尾'))]:
+            self.post_forward([source.id], mode, excerpt=data)
+            self.assertFalse(Message.objects.filter(chat=self.target_chat, type=MessageTypeChoice.TEXT).exists())
+        result = self.post_forward([source.id], 'excerpt', excerpt=part)
+        self.assertEqual(result.status_code, 200, result.content)
+        forwarded = Message.objects.get(chat=self.target_chat, type=MessageTypeChoice.TEXT)
+        self.assertEqual(forwarded.content, part['text'])
+        self.assertIsNone(forwarded.reply_to)
+        self.assertNotIn('example.org', result.content.decode())
+
+    def test_excerpt_cannot_bypass_visibility_or_forward_multiple_messages(self):
+        Friendship.ensure_locked_friendship(self.peer, self.target_peer)
+        hidden_chat = Chat.get_or_create_direct(self.peer, self.target_peer)
+        hidden = Message.objects.create(chat=hidden_chat, user=self.peer, type=MessageTypeChoice.TEXT, content='hidden')
+        source = Message.objects.create(chat=self.source_chat, user=self.peer, type=MessageTypeChoice.TEXT, content='hidden')
+        other = Message.objects.create(chat=self.source_chat, user=self.peer, type=MessageTypeChoice.TEXT, content='hidden')
+        for ids in ([hidden.pk], [source.pk, other.pk]):
+            self.post_forward(ids, 'excerpt', excerpt=dict(offset=0, text='hi'))
+            self.assertFalse(Message.objects.filter(chat=self.target_chat, type=MessageTypeChoice.TEXT).exists())
+
+    def test_excerpt_reply_keeps_correct_occurrence_and_hides_recalled_text(self):
+        source = Message.objects.create(chat=self.source_chat, user=self.peer, type=MessageTypeChoice.TEXT,
+                                        content='👋你好，第二次你好！')
+        def reply(offset):
+            return self.client.post('/messages/?chat_id=' + str(self.source_chat.id), data=json.dumps({
+                'type': MessageTypeChoice.TEXT, 'content': '收到', 'reply_to_message_id': source.pk,
+                'excerpt': dict(offset=offset, text='你好'),
+            }), content_type='application/json', **self.authorization())
+        reply(3)
+        self.assertFalse(Message.objects.filter(reply_to=source).exists())
+        result = reply(7)
+        self.assertEqual(result.status_code, 200, result.content)
+        message = Message.objects.get(reply_to=source)
+        payload = message.jsonl()['reply_to']
+        self.assertEqual(payload['content'], '你好')
+        self.assertEqual(payload['excerpt'], dict(offset=7, before='👋你好，第二次', after='！'))
+        message.reply_to.is_deleted = True
+        payload = message._reply_to_payload()
+        self.assertNotIn('excerpt', payload)
+        self.assertNotIn('你好', payload['content'])
 
     def test_individual_forward_reuses_media_asset(self):
         asset = MediaAsset.objects.create(

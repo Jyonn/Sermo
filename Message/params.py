@@ -54,10 +54,11 @@ class MessageParams(metaclass=Params):
     message_ids = Validator('message_ids').to(validate_message_ids)
     target_chat_ids = Validator('target_chat_ids').to(validate_target_chat_ids)
     forward_mode = Validator('mode', final_name='forward_mode').to(str).bool(
-        lambda value: value in ('individual', 'bundle'),
+        lambda value: value in ('individual', 'bundle', 'excerpt'),
         message=_('Unsupported forwarding mode'),
     )
     reply_to_message_id = Validator('reply_to_message_id', final_name='reply_to').to(int).to(Message.index).null().default(None)
+    excerpt = Validator('excerpt').bool(lambda value: isinstance(value, dict)).null().default(None)
     client_message_id = Validator('client_message_id').to(str).null().default(None)
     anonymous = Validator('anonymous').to(int).bool(lambda value: value in (0, 1)).default(0)
     mention_user_ids = ListValidator('mention_user_ids').element(Validator().to(int)).default([])
