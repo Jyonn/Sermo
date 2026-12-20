@@ -49,6 +49,58 @@ class TabletopRulesTests(SimpleTestCase):
         self.assertEqual({r['seat'] for r in b['showdown']}, {0, 2})
         self.assertIsNone(b['turn'])
 
+    def test_holdem_short_calls_layers_and_uncalled_return(self):
+        b = holdem._deal([10, 30, 60, 100], 0, 1)
+        # Aces beat kings, queens and jacks on a dry board.
+        b.update(hands=[[44, 45], [40, 41], [36, 37], [32, 33]],
+                 deck=[25, 18, 20, 12, 10, 5, 0, 22], players=list(range(4)))
+        holdem.move(b, 3, 'raise', 100)
+        for s, amount in enumerate([10, 28, 56]):
+            self.assertEqual(holdem.limits(b, s)['call'], amount)
+            holdem.move(b, s, 'call')
+        self.assertEqual([p['amount'] for p in b['pots']], [40, 60, 60])
+        self.assertEqual([p['awards'][0]['seat'] for p in b['pots']], [0, 1, 2])
+        self.assertEqual(b['refunds'], [0, 0, 0, 40])
+        self.assertEqual(holdem.chips(b), [40, 60, 60, 40])
+        self.assertEqual(holdem.next_hand(b)['stacks'], [40, 60, 60, 40])
+
+    def test_holdem_blind_runout_keeps_final_scores(self):
+        b = holdem._deal([200, 200], 0, 8)
+        b.update(players=[1, 2], scores=[-198, 198], totals=[-198, 198], pots=[], refunds=[0, 0])
+        new = holdem.next_hand(b)
+        self.assertIsNone(new['turn'])
+        self.assertEqual((new['blind'], new['paid']), (8, [2, 4]))
+        self.assertEqual(new['totals'], [amount - 200 for amount in holdem.chips(new)])
+
+    def test_holdem_dead_money_split_and_odd_chip(self):
+        b = holdem._deal([5, 10, 10, 20], 0, 1)
+        b.update(paid=[5, 10, 10, 8], folded=[3], community=[0, 5, 10, 15, 20],
+                 hands=[[44,45], [40,41], [42,43], [36,37]])
+        holdem._finish(b, [0, 1, 2])
+        self.assertEqual([p['amount'] for p in b['pots']], [20, 13])
+        self.assertEqual(holdem.chips(b), [20, 7, 6, 12])
+
+    def test_holdem_short_raise_requires_response_without_reopening(self):
+        b = holdem._deal([100, 13, 100], 0, 1)
+        holdem.move(b, 0, 'raise', 10)
+        holdem.move(b, 1, 'raise', 13)
+        self.assertEqual(holdem.limits(b, 2)['minimum'], 19)
+        holdem.move(b, 2, 'call')
+        self.assertFalse(holdem.limits(b, 0)['can_raise'])
+        with self.assertRaises(ValueError):
+            holdem.move(b, 0, 'raise', 30)
+        holdem.move(b, 0, 'call')
+        self.assertEqual((b['street'], b['turn']), (1, 2))
+        self.assertTrue(holdem.limits(b, 2)['can_raise'])
+        b = holdem._deal([100, 13, 16], 0, 1)
+        holdem.move(b, 0, 'raise', 10)
+        holdem.move(b, 1, 'raise', 13)
+        holdem.move(b, 2, 'raise', 16)
+        self.assertFalse(holdem.limits(b, 0)['can_raise'])
+        holdem.move(b, 0, 'call')
+        self.assertEqual(len(b['community']), 5)
+        self.assertIsNone(holdem._deal([200, 0, 1], 0, 1)['turn'])
+
     def test_relay_bridge_once_reverse_and_recycle(self):
         board = relay.start('relay', 0)
         board.update(hands=[[7, 15, 22], [16], [24], [17]], tracks=[0, 15 + 32])
@@ -401,12 +453,52 @@ class TabletopRoomTests(TestCase):
         state = self.client.get('/activities/holdem/table', **self.header(self.players[0])).json()['body']['table']
         self.assertEqual(state['board']['winners'], [2])
         self.assertEqual(state['board']['showdown'], [])
-        self.assertEqual(sorted(FourPlayerResult.objects.filter(table=table).values_list('score', flat=True)), [-2, 0, 0, 2])
-        for i in [3, 2, 0]:
-            state = self.act(self.players[i], 'holdem', 'ready', state, value=True)['table']
-        state = self.act(self.players[0], 'holdem', 'start', state)['table']
-        self.assertEqual(state['board']['button'], 1)
-        self.assertEqual(state['board']['paid'], [4, 0, 2])
+        self.assertEqual(state['status'], 'playing')
+        self.assertFalse(FourPlayerResult.objects.filter(table=table).exists())
+        self.act(self.players[1], 'holdem', 'join', code=state['code'], expected=400)
+        self.act(self.players[2], 'holdem', 'check', state, expected=400)
+        FourPlayerTable.objects.filter(pk=table.pk).update(deadline=timezone.now())
+        stale = self.act(self.players[2], 'holdem', 'fold', state)
+        self.assertTrue(stale['changed'])
+        state = self.client.get('/activities/holdem/table', **self.header(self.players[2])).json()['body']['table']
+        self.assertEqual(state['board']['hand_no'], 2)
+        self.assertEqual(state['board']['button'], 0)
+        self.assertEqual(state['board']['paid'], [0, 0, 2, 4])
+        self.assertEqual(state['board']['chips'], [200, 0, 200, 196])
+        self.assertNotIn('hands', state['board']['previous'])
+        self.assertEqual(state['round'], 1)
+
+    def test_holdem_elimination_spectating_and_one_champion(self):
+        state = self.invited_room('holdem')
+        table = FourPlayerTable.objects.get(code=state['code'])
+        table.board.update(hands=[[44, 45], [40, 41], [36, 37], [32, 33]],
+                           deck=[25, 18, 20, 12, 10, 5, 0, 22])
+        table.save(update_fields=['board'])
+        for i, action in [(3, 'raise'), (0, 'call'), (1, 'fold'), (2, 'fold')]:
+            state = self.act(self.players[i], 'holdem', action, state, amount=200)['table']
+        self.assertEqual(state['board']['eliminated'], [3])
+        self.assertEqual(state['board']['chips'], [406, 198, 196, 0])
+        FourPlayerTable.objects.filter(pk=table.pk).update(deadline=timezone.now())
+        state = self.client.get('/activities/holdem/table', **self.header(self.players[3])).json()['body']['table']
+        self.assertEqual(state['board']['hand'], [])
+        self.assertIsNone(state['board']['limits'])
+        self.act(self.players[3], 'holdem', 'trustee', state, value=True, expected=400)
+        self.act(self.players[3], 'holdem', 'leave', state)
+        table.refresh_from_db()
+        table.board.update(hands=[[44, 45], [40, 41], [36, 37], []],
+                           deck=[25, 18, 20, 12, 10, 5, 0, 22])
+        table.save(update_fields=['board'])
+        state = self.client.get('/activities/holdem/table', **self.header(self.players[1])).json()['body']['table']
+        for i, action in [(1, 'raise'), (2, 'call'), (0, 'call')]:
+            before = state
+            state = self.act(self.players[i], 'holdem', action, state, amount=198)['table']
+        self.assertEqual(state['status'], 'finished')
+        self.assertEqual(state['board']['champion'], 0)
+        self.assertEqual(state['board']['chips'], [800, 0, 0, 0])
+        self.assertTrue(self.act(self.players[0], 'holdem', 'call', before)['changed'])
+        results = FourPlayerResult.objects.filter(table=table)
+        self.assertEqual(sorted(results.values_list('score', flat=True)), [-200, -200, -200, 600])
+        self.assertEqual(results.get(won=True).user_id, self.players[0].pk)
 
     def test_mahjong_keeps_the_wall_private_and_invites_keep_the_room(self):
         state = self.invited_room('mahjong')

@@ -32,6 +32,7 @@ IDLE = timedelta(minutes=15)
 TURN = timedelta(seconds=35)
 CALL = timedelta(seconds=8)
 AUTOMATIC = timedelta(seconds=2)
+HAND_BREAK = timedelta(seconds=8)
 
 
 def _seats(table):
@@ -127,7 +128,8 @@ def _snapshot(key, table, seats, user, now):
                 can_start=table.status in BETWEEN_ROUNDS and own.position == table.host_position and _can_start(key, seats),
                 seats=[dict(position=seat.position, member=public_user(seat.user), ready=seat.ready, trustee=seat.trustee,
                             remaining=len(board['hands'][seat.position]) if _in_round(board, seat) else 0,
-                            score=board['scores'][seat.position] if _in_round(board, seat)
+                            score=(board.get('totals', board['scores']) if table.status == 'finished'
+                                   else board['scores'])[seat.position] if _in_round(board, seat)
                             and board['scores'] is not None else None) for seat in seats.values()],
                 board=_public_board(key, table, own))
 
@@ -156,10 +158,17 @@ def _schedule(key, table, seats, now):
 def _resolve_move(key, table, seats, now, previous_decision=None):
     board = table.board
     if board['scores'] is not None:
+        if key == 'holdem':
+            survivors = holdem.survivors(board)
+            if len(survivors) > 1:
+                table.deadline = now + HAND_BREAK
+                _touch(table)
+                return
+            board.update(champion=survivors[0], winners=survivors)
         table.status, table.deadline = 'finished', None
         FourPlayerResult.objects.bulk_create([
             FourPlayerResult(table=table, user_id=user_id, round_number=table.round_number,
-                             mode=table.mode, score=board['scores'][position],
+                             mode=table.mode, score=board.get('totals', board['scores'])[position],
                              won=position in board['winners'], finished_at=now)
             for position, user_id in enumerate(board['players'])
             if board['outcome'] != 'forfeit' or board['scores'][position] != 0
@@ -180,10 +189,18 @@ def _tick(key, table, seats, now):
     if table.status != 'playing':
         return
     missing = set(range(len(table.board['players']))) - seats.keys()
-    if (table.updated_at <= now - IDLE or (missing and (key != 'holdem' or not missing.issubset(table.board['folded'])))
+    if key == 'holdem':
+        if 'withdrawn' not in table.board:
+            table.board['withdrawn'] = sorted(missing.intersection(table.board['folded']))
+        missing.difference_update(table.board['withdrawn'])
+    if (table.updated_at <= now - IDLE or missing
             or any(not eligible(seat.user) or not _in_round(table.board, seat) for seat in seats.values())):
         _close(table)
     elif table.deadline and table.deadline <= now:
+        if key == 'holdem' and table.board['scores'] is not None:
+            table.board = holdem.next_hand(table.board)
+            _resolve_move(key, table, seats, now)
+            return
         turn = table.board['turn']
         if _must_pass(key, table):
             shuangkou.play(table.board, turn, [], table.mode)
@@ -314,8 +331,8 @@ def act(key, user, data):
     if action == 'leave':
         if table.status == 'playing' and key == 'holdem':
             old_turn = table.board['turn']
-            holdem.move(table.board, position, 'fold', leaving=True)
-            if table.board['turn'] != old_turn:
+            holdem.withdraw(table.board, position)
+            if table.board['turn'] != old_turn or (old_turn is None and len(holdem.survivors(table.board)) == 1):
                 _resolve_move(key, table, seats, now)
         elif table.status == 'playing':
             opponents = [seat for seat in seats if seat != position and (key != 'shuangkou' or seat % 2 != position % 2)]
@@ -348,6 +365,8 @@ def act(key, user, data):
                 _touch(table)
         else:
             raise FourPlayerErrors.INVALID
+    elif key == 'holdem' and (table.board['turn'] is None or not table.board['hands'][position]):
+        raise FourPlayerErrors.TURN
     elif action == 'trustee' and type(value) is bool:
         own.trustee = value
         own.save(update_fields=['trustee'])
