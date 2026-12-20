@@ -7,7 +7,7 @@ from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 from smartdjango import Code, Error
 
-from Activity import mahjong, relay, shuangkou
+from Activity import holdem, mahjong, relay, shuangkou
 from Activity.card_game import FORCED_PASS_TIME
 from Activity.models import FourPlayerResult, FourPlayerSeat, FourPlayerTable
 from Activity.table_activity import (BETWEEN_ROUNDS, FOUR_PLAYER_MODES, ROOM_WAIT, activity_run, eligible,
@@ -25,7 +25,7 @@ class FourPlayerErrors:
     INVALID = Error(_('Invalid table action'), code=Code.BadRequest)
 
 
-ENGINES = {'shuangkou': shuangkou, 'mahjong': mahjong, 'relay': relay}
+ENGINES = {'shuangkou': shuangkou, 'mahjong': mahjong, 'relay': relay, 'holdem': holdem}
 LIVE = (*BETWEEN_ROUNDS, 'playing')
 WAIT = timedelta(seconds=ROOM_WAIT)
 IDLE = timedelta(minutes=15)
@@ -60,11 +60,11 @@ def _code(value):
 
 
 def _capacity(key):
-    return relay.MAX_PLAYERS if key == 'relay' else 4
+    return getattr(ENGINES[key], 'MAX_PLAYERS', 4)
 
 
 def _can_start(key, seats):
-    minimum = relay.MIN_PLAYERS if key == 'relay' else 4
+    minimum = getattr(ENGINES[key], 'MIN_PLAYERS', 4)
     return minimum <= len(seats) <= _capacity(key) and all(
         seat.ready and eligible(seat.user) for seat in seats.values())
 
@@ -84,6 +84,8 @@ def _public_board(key, table, own):
                   forfeited_position=board.get('forfeited_position'))
     if key == 'relay':
         return dict(**common, **relay.visible(board, hand))
+    if key == 'holdem':
+        return dict(**common, **holdem.visible(board, own.position))
     if key == 'shuangkou':
         previous = shuangkou.classify(board['last'], table.mode) if playing else None
         your_turn = playing and board['turn'] == own.position
@@ -156,10 +158,11 @@ def _resolve_move(key, table, seats, now, previous_decision=None):
     if board['scores'] is not None:
         table.status, table.deadline = 'finished', None
         FourPlayerResult.objects.bulk_create([
-            FourPlayerResult(table=table, user_id=seat.user_id, round_number=table.round_number,
-                             mode=table.mode, score=board['scores'][seat.position],
-                             won=seat.position in board['winners'], finished_at=now) for seat in seats.values()
-            if board['outcome'] != 'forfeit' or board['scores'][seat.position] != 0
+            FourPlayerResult(table=table, user_id=user_id, round_number=table.round_number,
+                             mode=table.mode, score=board['scores'][position],
+                             won=position in board['winners'], finished_at=now)
+            for position, user_id in enumerate(board['players'])
+            if board['outcome'] != 'forfeit' or board['scores'][position] != 0
         ])
     elif not board.get('pending') or board['decision'] != previous_decision:
         _schedule(key, table, seats, now)
@@ -176,7 +179,8 @@ def _tick(key, table, seats, now):
         _close(table)
     if table.status != 'playing':
         return
-    if (table.updated_at <= now - IDLE or len(seats) != len(table.board['players'])
+    missing = set(range(len(table.board['players']))) - seats.keys()
+    if (table.updated_at <= now - IDLE or (missing and (key != 'holdem' or not missing.issubset(table.board['folded'])))
             or any(not eligible(seat.user) or not _in_round(table.board, seat) for seat in seats.values())):
         _close(table)
     elif table.deadline and table.deadline <= now:
@@ -256,13 +260,15 @@ def _join(key, run, user, code, now):
 def _start(key, table, seats, now):
     board = table.board
     dealer = board['winners'][0] if board.get('winners') else board.get('dealer', table.host_position)
-    if key == 'relay':
+    if key in ('relay', 'holdem'):
         # Compact in order so each moved seat lands on a vacancy between rounds.
         if dealer not in seats or (board and not _in_round(board, seats[dealer])):
             dealer = table.host_position
         order = sorted(seats)
         table.host_position = order.index(table.host_position)
-        table.board = relay.start(table.mode, order.index(dealer), len(order))
+        if key == 'holdem' and board:
+            dealer = next((s for s in order if s > board['button']), order[0])
+        table.board = ENGINES[key].start(table.mode, order.index(dealer), len(order))
         for position, old in enumerate(order):
             if position != old:
                 seat = seats[position] = seats.pop(old)
@@ -306,7 +312,12 @@ def act(key, user, data):
     position = own.position
     value = data.get('value')
     if action == 'leave':
-        if table.status == 'playing':
+        if table.status == 'playing' and key == 'holdem':
+            old_turn = table.board['turn']
+            holdem.move(table.board, position, 'fold', leaving=True)
+            if table.board['turn'] != old_turn:
+                _resolve_move(key, table, seats, now)
+        elif table.status == 'playing':
             opponents = [seat for seat in seats if seat != position and (key != 'shuangkou' or seat % 2 != position % 2)]
             scores = forfeit_scores(seats, position, opponents)
             table.board.update(outcome='forfeit', forfeited_position=position, turn=None, pending=None,
@@ -359,8 +370,15 @@ def _game_action(key, table, seats, position, action, data, now):
             if not isinstance(cards, list) or (action == 'play' and not cards):
                 raise ValueError('cards')
             shuangkou.play(board, position, cards, table.mode)
-        elif key == 'relay' and action in ('relay_play', 'relay_draw'):
-            relay.move(board, position, action, data.get('card'), data.get('lane'))
+        elif key == 'holdem' and action in ('check', 'fold', 'call', 'raise'):
+            holdem.move(board, position, action, data.get('amount'))
+        elif key == 'relay' and action in ('relay_call', 'relay_catch'):
+            relay.call(board, position, action)
+            _touch(table)
+            return
+        elif key == 'relay' and action in ('relay_play', 'relay_draw', 'relay_pass'):
+            relay.move(board, position, action, data.get('card'), data.get('lane'),
+                       data.get('color'), data.get('declare'))
         elif key == 'mahjong' and action == 'discard':
             mahjong.discard(board, position, data.get('tile'))
         elif key == 'mahjong' and action == 'mahjong_action':

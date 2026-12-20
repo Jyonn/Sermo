@@ -3,7 +3,7 @@ import json
 from django.test import RequestFactory, SimpleTestCase, TestCase
 from django.utils import timezone
 
-from Activity import mahjong, relay, shuangkou
+from Activity import holdem, mahjong, relay, shuangkou
 from Activity.models import ActivityCampaign, FourPlayerResult, FourPlayerTable, SpaceActivity
 from Chat.models import Chat, ChatMember, ChatMemberRoleChoice, ChatMemberStatusChoice, ChatTypeChoice
 from Message.models import Message, MessageTypeChoice
@@ -13,6 +13,42 @@ from utils import auth
 
 
 class TabletopRulesTests(SimpleTestCase):
+    def test_holdem_rankings_kickers_and_low_ace(self):
+        cards = [
+            [0, 5, 10, 19, 27], [0, 1, 10, 19, 27], [0, 1, 8, 9, 27],
+            [0, 1, 2, 19, 27], [44, 49, 2, 7, 8], [0, 4, 12, 20, 40],
+            [0, 1, 2, 8, 9], [0, 1, 2, 3, 27], [28, 32, 36, 40, 44]]
+        self.assertEqual([holdem.rank_five(c)[0] for c in cards], list(range(9)))
+        self.assertEqual(holdem.rank_five(cards[4]), (4, 5))
+        self.assertGreater(holdem.rank_five([0, 1, 10, 19, 44]), holdem.rank_five(cards[1]))
+        self.assertEqual(holdem.best(cards[-1] + [2, 3])[0], (8, 14))
+
+    def test_holdem_heads_up_streets_and_split(self):
+        b = holdem.start('holdem', 0, 2)
+        self.assertEqual((b['turn'], b['small'], b['big']), (0, 0, 1))
+        with self.assertRaises(ValueError):
+            holdem.move(b, 0, 'check')
+        for amount in (5, 201, True, 8.5):
+            with self.assertRaises(ValueError):
+                holdem.move(b, 0, 'raise', amount)
+        holdem.move(b, 0, 'raise', 14)
+        self.assertEqual(holdem.limits(b, 1)['minimum'], 24)
+        holdem.move(b, 1, 'call')
+        for n in (3, 4, 5):
+            self.assertEqual((b['turn'], len(b['community'])), (1, n))
+            holdem.move(b, 1, 'check')
+            holdem.move(b, 0, 'check')
+        self.assertEqual(len(b['showdown']), 2)
+        self.assertEqual(sum(b['scores']), 0)
+        b = holdem.start('holdem', 0, 3)
+        b.update(hands=[[0, 1], [4, 5], [8, 9]], deck=[10, 44, 11, 40, 12, 36, 32, 28, 13])
+        holdem.move(b, 0, 'raise', 200)
+        holdem.move(b, 1, 'fold')
+        holdem.move(b, 2, 'call')
+        self.assertEqual(b['scores'], [1, -2, 1])
+        self.assertEqual({r['seat'] for r in b['showdown']}, {0, 2})
+        self.assertIsNone(b['turn'])
+
     def test_relay_bridge_once_reverse_and_recycle(self):
         board = relay.start('relay', 0)
         board.update(hands=[[7, 15, 22], [16], [24], [17]], tracks=[0, 15 + 32])
@@ -57,6 +93,47 @@ class TabletopRulesTests(SimpleTestCase):
                 if board['turn'] is None:
                     break
             self.assertEqual(sum(board['scores']), 0)
+
+    def test_single_color_choice_draw_four_and_last_call(self):
+        b = relay.start('single', 0, 3)
+        b.update(hands=[[84, 1, 80], [18], [24]], tracks=[0])
+        self.assertNotIn(84, relay.options(b, b['hands'][0]))
+        b['hands'][0].remove(1)
+        for invalid in (None, True, -1, 4):
+            with self.assertRaises(ValueError):
+                relay.move(b, 0, 'relay_play', 84, 0, invalid)
+        relay.move(b, 0, 'relay_play', 84, 0, 3)
+        self.assertEqual((b['turn'], len(b['hands'][1]), b['uncalled']), (2, 5, 0))
+        self.assertEqual(relay.options(b, [1, 24, 80]), {24: [0], 80: [0]})
+        with self.assertRaises(ValueError):
+            relay.call(b, 2, 'relay_call')
+        relay.call(b, 2, 'relay_catch')
+        self.assertEqual(len(b['hands'][0]), 3)
+        with self.assertRaises(ValueError):
+            relay.call(b, 1, 'relay_catch')
+        b.update(turn=0, hands=[[80, 1], [18], [24]])
+        relay.move(b, 0, 'relay_play', 80, 0, 0)
+        relay.call(b, 0, 'relay_call')
+        self.assertEqual(b['called'], 0)
+        with self.assertRaises(ValueError):
+            relay.call(b, 1, 'relay_catch')
+
+    def test_single_draw_play_and_calls_close_on_next_action(self):
+        b = relay.start('single', 0, 2)
+        b.update(hands=[[11], [17, 12]], tracks=[0], stock=[7])
+        relay.move(b, 0, 'relay_draw')
+        self.assertEqual((b['turn'], b['drawn']), (0, 7))
+        relay.move(b, 0, 'relay_play', 7, 0)
+        self.assertEqual(b['turn'], 0)
+        b['stock'] = [80]
+        relay.move(b, 0, 'relay_draw')
+        with self.assertRaises(ValueError):
+            relay.call(b, 1, 'relay_catch')
+        relay.move(b, 0, 'relay_pass')
+        self.assertEqual(b['turn'], 1)
+        b.update(tracks=[9], hands=[[11], [73, 12]])
+        relay.move(b, 1, 'relay_play', 73, 0, declare=True)
+        self.assertEqual((b['turn'], b['called'], len(b['hands'][0])), (1, 1, 3))
 
     def test_firefight_wildcards_and_star_comparison(self):
         five = [*range(4), 53]
@@ -190,7 +267,7 @@ class TabletopRoomTests(TestCase):
         self.assertEqual(sorted(scores.values_list('score', flat=True)), [-5, 1, 1, 1, 1, 1])
 
     def test_relay_private_hands_validation_and_idempotent_settlement(self):
-        state = self.setup_room('relay')
+        state = self.setup_room('relay', 'relay')
         self.assertEqual(len(state['board']['hand']), 6)
         self.assertTrue({'hands', 'stock', 'spent', 'players'}.isdisjoint(state['board']))
         table = FourPlayerTable.objects.get(code=state['code'])
@@ -280,6 +357,8 @@ class TabletopRoomTests(TestCase):
 
     def test_relay_invitation_and_timeout_resume(self):
         state = self.invited_room('relay')
+        self.assertEqual(state['mode'], 'single')
+        self.assertEqual(len(state['board']['tracks']), 1)
         table = FourPlayerTable.objects.get(code=state['code'])
         table.deadline = timezone.now()
         table.save(update_fields=['deadline'])
@@ -287,7 +366,47 @@ class TabletopRoomTests(TestCase):
         resumed = reply.json()['body']['table']
         self.assertEqual(resumed['board']['moves'], 1)
         self.assertTrue(resumed['seats'][0]['trustee'])
+        table.refresh_from_db()
         self.assertEqual(resumed['board']['hand'], table.board['hands'][1])
+
+    def test_single_call_race_preserves_deadline_and_penalizes_once(self):
+        state = self.setup_room('relay')
+        table = FourPlayerTable.objects.get(code=state['code'])
+        table.board.update(hands=[[84, 12], [2], [9], [11]], tracks=[0], turn=0)
+        table.save(update_fields=['board'])
+        state = self.act(self.players[0], 'relay', 'relay_play', state, card=84, color=2, lane=0)['table']
+        self.assertEqual((state['board']['turn'], state['board']['uncalled']), (2, 0))
+        self.assertEqual(state['seats'][1]['remaining'], 5)
+        caught = self.act(self.players[3], 'relay', 'relay_catch', state)['table']
+        self.assertEqual(caught['deadline'], state['deadline'])
+        self.assertEqual(caught['seats'][0]['remaining'], 3)
+        self.assertTrue(self.act(self.players[0], 'relay', 'relay_call', state)['changed'])
+        self.act(self.players[2], 'relay', 'relay_catch', caught, expected=400)
+
+    def test_holdem_private_cards_exit_timeout_and_button_rotation(self):
+        state = self.invited_room('holdem')
+        self.assertEqual(state['board']['turn'], 3)
+        self.assertEqual(len(state['board']['hand']), 2)
+        self.assertEqual(state['board']['showdown'], [])
+        self.assertTrue({'deck', 'players', 'hands'}.isdisjoint(state['board']))
+        self.act(self.players[0], 'holdem', 'call', state, expected=400)
+        deadline = state['deadline']
+        self.act(self.players[1], 'holdem', 'leave', state)
+        state = self.client.get('/activities/holdem/table', **self.header(self.players[3])).json()['body']['table']
+        self.assertEqual(state['deadline'], deadline)
+        state = self.act(self.players[3], 'holdem', 'fold', state)['table']
+        table = FourPlayerTable.objects.get(code=state['code'])
+        table.deadline = timezone.now()
+        table.save(update_fields=['deadline'])
+        state = self.client.get('/activities/holdem/table', **self.header(self.players[0])).json()['body']['table']
+        self.assertEqual(state['board']['winners'], [2])
+        self.assertEqual(state['board']['showdown'], [])
+        self.assertEqual(sorted(FourPlayerResult.objects.filter(table=table).values_list('score', flat=True)), [-2, 0, 0, 2])
+        for i in [3, 2, 0]:
+            state = self.act(self.players[i], 'holdem', 'ready', state, value=True)['table']
+        state = self.act(self.players[0], 'holdem', 'start', state)['table']
+        self.assertEqual(state['board']['button'], 1)
+        self.assertEqual(state['board']['paid'], [4, 0, 2])
 
     def test_mahjong_keeps_the_wall_private_and_invites_keep_the_room(self):
         state = self.invited_room('mahjong')
