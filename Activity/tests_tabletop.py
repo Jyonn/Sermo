@@ -3,7 +3,7 @@ import json
 from django.test import RequestFactory, SimpleTestCase, TestCase
 from django.utils import timezone
 
-from Activity import mahjong, shuangkou
+from Activity import mahjong, relay, shuangkou
 from Activity.models import ActivityCampaign, FourPlayerResult, FourPlayerTable, SpaceActivity
 from Chat.models import Chat, ChatMember, ChatMemberRoleChoice, ChatMemberStatusChoice, ChatTypeChoice
 from Message.models import Message, MessageTypeChoice
@@ -13,6 +13,30 @@ from utils import auth
 
 
 class TabletopRulesTests(SimpleTestCase):
+    def test_relay_bridge_once_reverse_and_recycle(self):
+        board = relay.start('relay', 0)
+        board.update(hands=[[7, 15, 22], [16], [24], [17]], tracks=[0, 15 + 32])
+        relay.move(board, 0, 'relay_play', 7, 0)
+        self.assertEqual((board['turn'], board['direction'], board['bonus']), (0, -1, True))
+        relay.move(board, 0, 'relay_play', 15, 1)
+        self.assertEqual((board['turn'], board['direction'], board['bonus']), (1, 1, False))
+        board['stock'] = []
+        relay.move(board, 1, 'relay_draw')
+        self.assertEqual(len(board['hands'][1]), 2)
+        self.assertEqual(board['tracks'], [7, 15])
+        self.assertIsNone(relay.visible(board, [])['previous']['card'])
+
+    def test_relay_auto_keeps_all_cards_and_terminates(self):
+        for dealer in range(4):
+            board = relay.start('relay', dealer)
+            for _ in range(relay.LIMIT):
+                relay.automatic(board)
+                self.assertEqual(sorted(sum(board['hands'], []) + board['stock'] + board['spent']
+                                        + board['tracks']), list(range(64)))
+                if board['turn'] is None:
+                    break
+            self.assertEqual(sum(board['scores']), 0)
+
     def test_firefight_wildcards_and_star_comparison(self):
         five = [*range(4), 53]
         self.assertIsNone(shuangkou.classify(five, 'classic'))
@@ -113,6 +137,24 @@ class TabletopRoomTests(TestCase):
             state = self.act(user, game, 'ready', state, value=True)['table']
         return self.act(self.players[0], game, 'start', state)['table']
 
+    def test_relay_private_hands_validation_and_idempotent_settlement(self):
+        state = self.setup_room('relay')
+        self.assertEqual(len(state['board']['hand']), 6)
+        self.assertTrue({'hands', 'stock', 'spent', 'players'}.isdisjoint(state['board']))
+        table = FourPlayerTable.objects.get(code=state['code'])
+        table.board.update(hands=[[1], [2], [3], [4]], tracks=[0, 15], turn=0)
+        table.save(update_fields=['board'])
+        for seat, card, lane in [(0, 1, 1), (1, 2, 0), (0, 2, 0), (0, True, 0), (0, 1, -1)]:
+            self.act(self.players[seat], 'relay', 'relay_play', state, expected=400, card=card, lane=lane)
+        self.act(self.players[0], 'relay', 'relay_draw', state, expected=400)
+        play = lambda: self.act(self.players[0], 'relay', 'relay_play', state, card=1, lane=0)
+        final = play()['table']
+        self.assertEqual(final['status'], 'finished')
+        self.assertEqual(final['board']['tracks'], [1, 15])
+        self.assertEqual([seat['score'] for seat in final['seats']], [3, -1, -1, -1])
+        self.assertTrue(play()['changed'])
+        self.assertEqual(FourPlayerResult.objects.filter(table=table).count(), 4)
+
     def test_firefight_room_masks_cards_and_persists_game_results(self):
         self.players[2] = self.space.ensure_official_user()
         self.act(self.players[0], 'shuangkou', 'create', expected=403)
@@ -160,35 +202,52 @@ class TabletopRoomTests(TestCase):
             self.assertEqual(set(following['board']['suggested']), {4, 5, 6, 53})
             self.assertEqual(following['deadline'] - following['server_now'], 35)
 
-    def test_mahjong_keeps_the_wall_private_and_invites_keep_the_room(self):
-        self.claim('mahjong')
+    def invited_room(self, game):
+        self.claim(game)
         host = self.players[0] = self.space.ensure_official_user()
-        details = self.client.get('/activities/mahjong', **self.header(host)).json()['body']
+        details = self.client.get(f'/activities/{game}', **self.header(host)).json()['body']
         self.assertTrue(details['verified'])
-        state = self.act(host, 'mahjong', 'create')['table']
+        self.assertEqual(details['theme'], game)
+        self.assertIsNone(details['ends_at'])
+        state = self.act(host, game, 'create')['table']
         group = Chat.objects.create(space=self.space, chat_type=ChatTypeChoice.GROUP, created_by=host)
         for user in self.players:
             ChatMember.objects.create(chat=group, user=user, role=ChatMemberRoleChoice.MEMBER,
                                       status=ChatMemberStatusChoice.ACTIVE, joined_at=timezone.now())
         message = Message.create(group, host, MessageTypeChoice.ACTIVITY, json.dumps({
-            'kind': 'table_room', 'activity_key': 'mahjong', 'room_code': state['code'],
+            'kind': 'table_room', 'activity_key': game, 'room_code': state['code'],
         }))
         reader = RequestFactory().get('/')
         reader.user = self.players[1]
         self.assertEqual(message._payload_for_type(reader)['table_room_code'], state['code'])
         for user in self.players[1:]:
-            state = self.act(user, 'mahjong', 'join', code=state['code'])['table']
+            state = self.act(user, game, 'join', code=state['code'])['table']
         for user in self.players:
-            state = self.act(user, 'mahjong', 'ready', state, value=True)['table']
-        state = self.act(host, 'mahjong', 'start', state)['table']
+            state = self.act(user, game, 'ready', state, value=True)['table']
+        return self.act(host, game, 'start', state)['table']
+
+    def test_relay_invitation_and_timeout_resume(self):
+        state = self.invited_room('relay')
+        table = FourPlayerTable.objects.get(code=state['code'])
+        table.deadline = timezone.now()
+        table.save(update_fields=['deadline'])
+        reply = self.client.get('/activities/relay/table', {'code': table.code}, **self.header(self.players[1]))
+        resumed = reply.json()['body']['table']
+        self.assertEqual(resumed['board']['moves'], 1)
+        self.assertTrue(resumed['seats'][0]['trustee'])
+        self.assertEqual(resumed['board']['hand'], table.board['hands'][1])
+
+    def test_mahjong_keeps_the_wall_private_and_invites_keep_the_room(self):
+        state = self.invited_room('mahjong')
         self.assertEqual(len(state['board']['hand']), 14)
         self.assertEqual(state['board']['wall_count'], 83)
         self.assertNotIn('wall', state['board'])
         self.assertNotIn('hands', state['board'])
-        self.act(host, 'mahjong', 'discard', state, tile=state['board']['hand'][0])
+        self.act(self.players[0], 'mahjong', 'discard', state, tile=state['board']['hand'][0])
 
     def test_forfeit_charges_the_quitter_and_leaves_the_partner_neutral(self):
-        for game, scores in (('shuangkou', {0: -2, 1: 1, 3: 1}), ('mahjong', {0: -3, 1: 1, 2: 1, 3: 1})):
+        for game, scores in (('shuangkou', {0: -2, 1: 1, 3: 1}), ('mahjong', {0: -3, 1: 1, 2: 1, 3: 1}),
+                             ('relay', {0: -3, 1: 1, 2: 1, 3: 1})):
             with self.subTest(game=game):
                 state = self.setup_room(game)
                 self.assertIsNone(self.act(self.players[0], game, 'leave', state)['table'])

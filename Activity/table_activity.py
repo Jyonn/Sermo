@@ -6,7 +6,7 @@ from Activity.models import SpaceActivity
 from Activity.presentation import presentation
 
 
-FOUR_PLAYER_MODES = ('shuangkou', 'mahjong')
+FOUR_PLAYER_MODES = ('shuangkou', 'mahjong', 'relay')
 TABLE_MODES = ('landlord', *FOUR_PLAYER_MODES)
 BETWEEN_ROUNDS = ('waiting', 'finished')
 ROOM_WAIT = 30 * 60

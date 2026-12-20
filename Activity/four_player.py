@@ -7,7 +7,7 @@ from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 from smartdjango import Code, Error
 
-from Activity import mahjong, shuangkou
+from Activity import mahjong, relay, shuangkou
 from Activity.card_game import FORCED_PASS_TIME
 from Activity.models import FourPlayerResult, FourPlayerSeat, FourPlayerTable
 from Activity.table_activity import (BETWEEN_ROUNDS, FOUR_PLAYER_MODES, ROOM_WAIT, activity_run, eligible,
@@ -25,7 +25,7 @@ class FourPlayerErrors:
     INVALID = Error(_('Invalid table action'), code=Code.BadRequest)
 
 
-ENGINES = {'shuangkou': shuangkou, 'mahjong': mahjong}
+ENGINES = {'shuangkou': shuangkou, 'mahjong': mahjong, 'relay': relay}
 LIVE = (*BETWEEN_ROUNDS, 'playing')
 WAIT = timedelta(seconds=ROOM_WAIT)
 IDLE = timedelta(minutes=15)
@@ -72,6 +72,8 @@ def _public_board(key, table, own):
     hand = board['hands'][own.position] if same_player else []
     common = dict(hand=hand, turn=board['turn'], winners=board['winners'], outcome=board['outcome'],
                   forfeited_position=board.get('forfeited_position'))
+    if key == 'relay':
+        return dict(**common, **relay.visible(board, hand))
     if key == 'shuangkou':
         previous = shuangkou.classify(board['last'], table.mode) if playing else None
         your_turn = playing and board['turn'] == own.position
@@ -178,7 +180,7 @@ def _tick(key, table, seats, now):
         if key == 'shuangkou':
             shuangkou.automatic(table.board, table.mode)
         else:
-            mahjong.automatic(table.board)
+            ENGINES[key].automatic(table.board)
         _resolve_move(key, table, seats, now)
 
 
@@ -280,7 +282,7 @@ def act(key, user, data):
     value = data.get('value')
     if action == 'leave':
         if table.status == 'playing':
-            opponents = [seat for seat in seats if seat != position and (key == 'mahjong' or seat % 2 != position % 2)]
+            opponents = [seat for seat in seats if seat != position and (key != 'shuangkou' or seat % 2 != position % 2)]
             scores = forfeit_scores(seats, position, opponents)
             table.board.update(outcome='forfeit', forfeited_position=position, turn=None, pending=None,
                                winners=opponents, scores=[scores[seat] for seat in range(4)])
@@ -332,6 +334,8 @@ def _game_action(key, table, seats, position, action, data, now):
             if not isinstance(cards, list) or (action == 'play' and not cards):
                 raise ValueError('cards')
             shuangkou.play(board, position, cards, table.mode)
+        elif key == 'relay' and action in ('relay_play', 'relay_draw'):
+            relay.move(board, position, action, data.get('card'), data.get('lane'))
         elif key == 'mahjong' and action == 'discard':
             mahjong.discard(board, position, data.get('tile'))
         elif key == 'mahjong' and action == 'mahjong_action':
