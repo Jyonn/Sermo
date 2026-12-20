@@ -1,21 +1,34 @@
-"""Twin-track relay: two copies of each of four suits numbered 1 to 8."""
+"""Twin Tracks. Each suit has two sets of 1–8, two skips, two +2 and one prism."""
 from secrets import SystemRandom
 
 MODES = ('relay',)
 LIMIT = 160
+MIN_PLAYERS, MAX_PLAYERS = 2, 6
+SKIP, DRAW_TWO, PRISM = 9, 10, 11
 
 
-def start(mode, dealer):
-    deck = list(range(64))
-    SystemRandom().shuffle(deck)
-    return dict(hands=[sorted(deck[i:i+6], key=lambda c: c % 32) for i in range(0, 24, 6)],
-                tracks=deck[24:26], stock=deck[26:], spent=[], turn=dealer, direction=1,
+def face(card):
+    if card < 64:
+        return (card % 32) // 8, card % 8 + 1
+    return card % 4, SKIP + (card - 64) // 8
+
+
+def start(mode, dealer, count=4):
+    if not MIN_PLAYERS <= count <= MAX_PLAYERS or not 0 <= dealer < count:
+        raise ValueError('players')
+    rng = SystemRandom()
+    tracks = rng.sample(range(64), 2)
+    deck = [card for card in range(84) if card not in tracks]
+    rng.shuffle(deck)
+    return dict(hands=[sorted(deck[i:i+6], key=face) for i in range(0, 6 * count, 6)],
+                tracks=tracks, stock=deck[6 * count:], spent=[], turn=dealer, direction=1,
                 bonus=False, previous=None, moves=0, winners=[], scores=None, outcome=None)
 
 
 def lanes(card, tracks):
-    return [i for i, top in enumerate(tracks)
-            if card % 8 == top % 8 or card % 32 // 8 == top % 32 // 8]
+    suit, rank = face(card)
+    return [i for i, (color, number) in enumerate(map(face, tracks))
+            if rank == PRISM or suit == color or rank == number]
 
 
 def options(board, hand):
@@ -28,29 +41,42 @@ def visible(board, hand):
                 options=options(board, hand))
 
 
+def _draw(board, hand, count):
+    for _ in range(count):
+        if not board['stock']:
+            board['stock'], board['spent'] = board['spent'], []
+            SystemRandom().shuffle(board['stock'])
+        if not board['stock']:
+            break
+        hand.append(board['stock'].pop())
+    hand.sort(key=face)
+
+
 def move(board, seat, action, card=None, lane=None):
     if board['turn'] != seat or board['scores'] is not None:
         raise ValueError('turn')
     hand = board['hands'][seat]
     legal = options(board, hand)
     bonus = False
+    count = len(board['hands'])
+    steps = 1
     if action == 'relay_play':
         if type(card) is not int or type(lane) is not int or lane not in legal.get(card, ()):
             raise ValueError('cards')
-        bonus = len(legal[card]) == 2 and not board['bonus'] and len(hand) > 1
+        rank = face(card)[1]
+        bonus = rank <= 8 and len(legal[card]) == 2 and not board['bonus'] and len(hand) > 1
         hand.remove(card)
         board['spent'].append(board['tracks'][lane])
         board['tracks'][lane] = card
-        if card % 8 == 7:
+        if rank == 8:
             board['direction'] *= -1
+        elif rank == SKIP:
+            steps = 2
+        elif rank == DRAW_TWO:
+            _draw(board, board['hands'][(seat + board['direction']) % count], 2)
         board['previous'] = dict(seat=seat, lane=lane, card=card)
     elif action == 'relay_draw' and not legal:
-        if not board['stock']:
-            board['stock'], board['spent'] = board['spent'], []
-            SystemRandom().shuffle(board['stock'])
-        if board['stock']:
-            hand.append(board['stock'].pop())
-            hand.sort(key=lambda c: c % 32)
+        _draw(board, hand, 1)
         board['previous'] = dict(seat=seat, lane=None, card=None)
     else:
         raise ValueError('cards')
@@ -58,11 +84,11 @@ def move(board, seat, action, card=None, lane=None):
     board['bonus'] = bonus
     if not hand:
         board.update(turn=None, winners=[seat], outcome='relay_finish',
-                     scores=[3 if i == seat else -1 for i in range(4)])
+                     scores=[count - 1 if i == seat else -1 for i in range(count)])
     elif board['moves'] >= LIMIT:
-        board.update(turn=None, scores=[0] * 4, winners=[], outcome='draw', bonus=False)
+        board.update(turn=None, scores=[0] * count, winners=[], outcome='draw', bonus=False)
     elif not bonus:
-        board['turn'] = (seat + board['direction']) % 4
+        board['turn'] = (seat + steps * board['direction']) % count
 
 
 def automatic(board):
@@ -77,6 +103,7 @@ def automatic(board):
         card, lane = choice
         tracks = board['tracks'].copy()
         tracks[lane] = card
-        return (len(legal[card]), sum(bool(lanes(c, tracks)) for c in hand if c != card))
+        bridge = card < 64 and len(legal[card]) == 2 and not board['bonus']
+        return (bridge, face(card)[1] != PRISM, sum(bool(lanes(c, tracks)) for c in hand if c != card))
     best = max(((c, i) for c in legal for i in legal[c]), key=rank)
     move(board, seat, 'relay_play', *best)

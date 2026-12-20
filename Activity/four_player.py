@@ -1,4 +1,4 @@
-"""Shared server-owned room lifecycle for the four-player activities."""
+"""Shared server-owned room lifecycle for tabletop activities."""
 from datetime import timedelta
 
 from django.db import transaction
@@ -59,8 +59,18 @@ def _code(value):
     return code
 
 
-def _can_start(seats):
-    return len(seats) == 4 and all(seat.ready and eligible(seat.user) for seat in seats.values())
+def _capacity(key):
+    return relay.MAX_PLAYERS if key == 'relay' else 4
+
+
+def _can_start(key, seats):
+    minimum = relay.MIN_PLAYERS if key == 'relay' else 4
+    return minimum <= len(seats) <= _capacity(key) and all(
+        seat.ready and eligible(seat.user) for seat in seats.values())
+
+
+def _in_round(board, seat):
+    return board and seat.position < len(board['players']) and board['players'][seat.position] == seat.user_id
 
 
 def _public_board(key, table, own):
@@ -68,7 +78,7 @@ def _public_board(key, table, own):
     if not board:
         return None
     playing = table.status == 'playing'
-    same_player = board['players'][own.position] == own.user_id
+    same_player = _in_round(board, own)
     hand = board['hands'][own.position] if same_player else []
     common = dict(hand=hand, turn=board['turn'], winners=board['winners'], outcome=board['outcome'],
                   forfeited_position=board.get('forfeited_position'))
@@ -112,11 +122,11 @@ def _snapshot(key, table, seats, user, now):
                 host=table.host_position, your_seat=own.position, server_now=now.timestamp(),
                 quick_voice=visible_voice(table, [seat.user_id for seat in seats.values() if eligible(seat.user)], user.pk, now),
                 deadline=table.deadline.timestamp() if table.deadline else None,
-                can_start=table.status in BETWEEN_ROUNDS and own.position == table.host_position and _can_start(seats),
+                can_start=table.status in BETWEEN_ROUNDS and own.position == table.host_position and _can_start(key, seats),
                 seats=[dict(position=seat.position, member=public_user(seat.user), ready=seat.ready, trustee=seat.trustee,
-                            remaining=len(board['hands'][seat.position]) if board and board['players'][seat.position] == seat.user_id else 0,
-                            score=board['scores'][seat.position] if board and board['scores'] is not None
-                            and board['players'][seat.position] == seat.user_id else None) for seat in seats.values()],
+                            remaining=len(board['hands'][seat.position]) if _in_round(board, seat) else 0,
+                            score=board['scores'][seat.position] if _in_round(board, seat)
+                            and board['scores'] is not None else None) for seat in seats.values()],
                 board=_public_board(key, table, own))
 
 
@@ -166,7 +176,8 @@ def _tick(key, table, seats, now):
         _close(table)
     if table.status != 'playing':
         return
-    if table.updated_at <= now - IDLE or len(seats) != 4 or any(not eligible(seat.user) for seat in seats.values()):
+    if (table.updated_at <= now - IDLE or len(seats) != len(table.board['players'])
+            or any(not eligible(seat.user) or not _in_round(table.board, seat) for seat in seats.values())):
         _close(table)
     elif table.deadline and table.deadline <= now:
         turn = table.board['turn']
@@ -205,7 +216,8 @@ def lobby(key, user, code=None):
     rooms = []
     if not current or current['status'] == 'abandoned':
         available = FourPlayerTable.objects.filter(run=run, status__in=BETWEEN_ROUNDS, updated_at__gt=now - WAIT)
-        available = available.annotate(seat_count=Count('seats')).filter(seat_count__gt=0, seat_count__lt=4).defer('board')
+        available = available.annotate(seat_count=Count('seats')).filter(
+            seat_count__gt=0, seat_count__lt=_capacity(mode)).defer('board')
         available = available.prefetch_related(Prefetch('seats', queryset=FourPlayerSeat.objects.select_related('user').order_by('position')))
         for room in available.order_by('-updated_at')[:30]:
             members = {seat.position: seat.user for seat in room.seats.all() if eligible(seat.user)}
@@ -231,9 +243,9 @@ def _join(key, run, user, code, now):
     seats = _seats(table)
     for position in [item for item, seat in seats.items() if not eligible(seat.user)]:
         seats.pop(position).delete()
-    if len(seats) == 4:
+    if len(seats) >= _capacity(key):
         raise FourPlayerErrors.TABLE
-    position = min(set(range(4)) - set(seats))
+    position = min(set(range(_capacity(key))) - set(seats))
     seats[position] = FourPlayerSeat.objects.create(table=table, user=user, position=position)
     if table.host_position not in seats:
         table.host_position = min(seats)
@@ -244,8 +256,21 @@ def _join(key, run, user, code, now):
 def _start(key, table, seats, now):
     board = table.board
     dealer = board['winners'][0] if board.get('winners') else board.get('dealer', table.host_position)
-    table.board = ENGINES[key].start(table.mode, dealer)
-    table.board['players'] = [seats[position].user_id for position in range(4)]
+    if key == 'relay':
+        # Compact in order so each moved seat lands on a vacancy between rounds.
+        if dealer not in seats or (board and not _in_round(board, seats[dealer])):
+            dealer = table.host_position
+        order = sorted(seats)
+        table.host_position = order.index(table.host_position)
+        table.board = relay.start(table.mode, order.index(dealer), len(order))
+        for position, old in enumerate(order):
+            if position != old:
+                seat = seats[position] = seats.pop(old)
+                seat.position = position
+                seat.save(update_fields=['position'])
+    else:
+        table.board = ENGINES[key].start(table.mode, dealer)
+    table.board['players'] = [seats[position].user_id for position in range(len(seats))]
     table.status = 'playing'
     table.round_number += 1
     for seat in seats.values():
@@ -285,7 +310,7 @@ def act(key, user, data):
             opponents = [seat for seat in seats if seat != position and (key != 'shuangkou' or seat % 2 != position % 2)]
             scores = forfeit_scores(seats, position, opponents)
             table.board.update(outcome='forfeit', forfeited_position=position, turn=None, pending=None,
-                               winners=opponents, scores=[scores[seat] for seat in range(4)])
+                               winners=opponents, scores=[scores[seat] for seat in range(len(seats))])
             _resolve_move(key, table, seats, now)
         own.delete()
         seats.pop(position)
@@ -301,7 +326,7 @@ def act(key, user, data):
             own.ready = value
             own.save(update_fields=['ready'])
             _touch(table)
-        elif action == 'start' and position == table.host_position and _can_start(seats):
+        elif action == 'start' and position == table.host_position and _can_start(key, seats):
             _start(key, table, seats, now)
         elif action == 'mode' and position == table.host_position and value in ENGINES[key].MODES:
             if table.mode != value:

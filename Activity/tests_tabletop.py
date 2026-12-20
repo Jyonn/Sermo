@@ -26,13 +26,34 @@ class TabletopRulesTests(SimpleTestCase):
         self.assertEqual(board['tracks'], [7, 15])
         self.assertIsNone(relay.visible(board, [])['previous']['card'])
 
+    def test_relay_actions_follow_direction_and_prisms_never_bridge(self):
+        board = relay.start('relay', 0, 3)
+        board.update(hands=[[64, 12], [73, 22], [83, 19]], tracks=[0, 9], direction=-1)
+        relay.move(board, 0, 'relay_play', 64, 0)
+        self.assertEqual(board['turn'], 1)
+        relay.move(board, 1, 'relay_play', 73, 1)
+        self.assertEqual(len(board['hands'][0]), 3)
+        self.assertEqual(board['turn'], 0)
+        self.assertEqual(relay.lanes(83, board['tracks']), [0, 1])
+        board.update(turn=2)
+        relay.move(board, 2, 'relay_play', 83, 1)
+        self.assertEqual(board['turn'], 1)
+        self.assertEqual(relay.lanes(25, board['tracks']), [1])
+        self.assertEqual(relay.lanes(65, board['tracks']), [0])
+        duo = relay.start('relay', 0, 2)
+        duo.update(hands=[[64, 1], [2]], tracks=[0, 9])
+        relay.move(duo, 0, 'relay_play', 64, 0)
+        self.assertEqual(duo['turn'], 0)
+        relay.move(duo, 0, 'relay_play', 1, 0)
+        self.assertEqual(duo['scores'], [1, -1])
+
     def test_relay_auto_keeps_all_cards_and_terminates(self):
-        for dealer in range(4):
-            board = relay.start('relay', dealer)
+        for count in range(2, 7):
+            board = relay.start('relay', count - 1, count)
             for _ in range(relay.LIMIT):
                 relay.automatic(board)
                 self.assertEqual(sorted(sum(board['hands'], []) + board['stock'] + board['spent']
-                                        + board['tracks']), list(range(64)))
+                                        + board['tracks']), list(range(84)))
                 if board['turn'] is None:
                     break
             self.assertEqual(sum(board['scores']), 0)
@@ -136,6 +157,37 @@ class TabletopRoomTests(TestCase):
         for user in self.players:
             state = self.act(user, game, 'ready', state, value=True)['table']
         return self.act(self.players[0], game, 'start', state)['table']
+
+    def test_relay_two_to_six_reseats_and_keeps_old_hands_private(self):
+        self.claim('relay')
+        host, second, third, *others = self.players + [
+            User.create(self.space, name, verified=True) for name in ('Five', 'Six', 'Seven', 'Eight')]
+        state = self.act(host, 'relay', 'create')['table']
+        state = self.act(host, 'relay', 'ready', state, value=True)['table']
+        self.assertFalse(state['can_start'])
+        self.act(host, 'relay', 'start', state, expected=400)
+        for user in [second, third]:
+            state = self.act(user, 'relay', 'join', code=state['code'])['table']
+        self.act(host, 'relay', 'leave', state)
+        state = self.client.get('/activities/relay/table', **self.header(second)).json()['body']['table']
+        for user in [third, second]:
+            state = self.act(user, 'relay', 'ready', state, value=True)['table']
+        self.assertTrue(state['can_start'])
+        state = self.act(second, 'relay', 'start', state)['table']
+        self.assertEqual((state['host'], state['your_seat'], state['board']['turn']), (0, 0, 0))
+        self.act(third, 'relay', 'leave', state)
+        for user in others:
+            state = self.act(user, 'relay', 'join', code=state['code'])['table']
+            self.assertEqual(state['board']['hand'], [])
+            self.assertIsNone(state['seats'][-1]['score'])
+        self.act(host, 'relay', 'join', code=state['code'], expected=400)
+        for user in others + [second]:
+            state = self.act(user, 'relay', 'ready', state, value=True)['table']
+        state = self.act(second, 'relay', 'start', state)['table']
+        self.assertEqual([seat['remaining'] for seat in state['seats']], [6] * 6)
+        self.act(others[-1], 'relay', 'leave', state)
+        scores = FourPlayerResult.objects.filter(table__code=state['code'], round_number=2)
+        self.assertEqual(sorted(scores.values_list('score', flat=True)), [-5, 1, 1, 1, 1, 1])
 
     def test_relay_private_hands_validation_and_idempotent_settlement(self):
         state = self.setup_room('relay')
