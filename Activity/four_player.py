@@ -2,7 +2,6 @@
 from datetime import timedelta
 
 from django.db import transaction
-from django.db.models import Count, Prefetch
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 from smartdjango import Code, Error
@@ -11,13 +10,14 @@ from Activity import holdem, mahjong, relay, shuangkou
 from Activity.card_game import FORCED_PASS_TIME
 from Activity.models import FourPlayerResult, FourPlayerSeat, FourPlayerTable
 from Activity.table_activity import (BETWEEN_ROUNDS, FOUR_PLAYER_MODES, ROOM_WAIT, activity_run, eligible,
-                                     forfeit_scores, new_room, open_campaign_rooms, public_user, room_code, same_player)
+                                     forfeit_scores, new_room, joinable_tables, public_user, room_code, same_player, waiting_tables)
 
 
 @Error.register
 class FourPlayerErrors:
     CLOSED = Error(_('This space has not opened this game'), code=Code.Forbidden)
     ACCOUNT = Error(_('A verified account is required'), code=Code.Forbidden)
+    IDENTITY = Error(_('This verified identity is already seated'), code=Code.BadRequest)
     TABLE = Error(_('This table is full or no longer available'), code=Code.BadRequest)
     BUSY = Error(_('Finish or leave your current table first'), code=Code.BadRequest)
     TURN = Error(_('It is not your turn'), code=Code.BadRequest)
@@ -236,15 +236,8 @@ def lobby(key, user, code=None):
         current = _snapshot(mode, table, seats, user, now)
     rooms = []
     if not current or current['status'] == 'abandoned':
-        available = FourPlayerTable.objects.filter(run=run, status__in=BETWEEN_ROUNDS, updated_at__gt=now - WAIT)
-        available = available.annotate(seat_count=Count('seats')).filter(
-            seat_count__gt=0, seat_count__lt=_capacity(mode)).defer('board')
-        available = available.prefetch_related(Prefetch('seats', queryset=FourPlayerSeat.objects.select_related('user').order_by('position')))
-        for room in available.order_by('-updated_at')[:30]:
-            members = {seat.position: seat.user for seat in room.seats.all() if eligible(seat.user)}
-            if members:
-                rooms.append(dict(code=room.code, mode=room.mode, count=len(members),
-                                  host=public_user(members.get(room.host_position, next(iter(members.values()))), user)))
+        rooms = waiting_tables(FourPlayerTable, FourPlayerSeat.objects, run, user, now,
+                               _capacity(mode), include_mode=True)
     return dict(table=current, rooms=rooms)
 
 
@@ -257,15 +250,17 @@ def _join(key, run, user, code, now):
             if code and code != current.code:
                 raise FourPlayerErrors.BUSY
             return current, seats
-    table = (open_campaign_rooms(FourPlayerTable.objects.select_for_update(), run, now).filter(code=code).first()
+    table = (joinable_tables(FourPlayerTable.objects.select_for_update(), run, now).filter(code=code).first()
              if code else new_room(FourPlayerTable, run=run, mode=ENGINES[key].MODES[0]))
-    if not table or table.status not in BETWEEN_ROUNDS or table.updated_at <= now - WAIT:
+    if not table:
         raise FourPlayerErrors.TABLE
     seats = _seats(table)
     for position in [item for item, seat in seats.items() if not eligible(seat.user)]:
         seats.pop(position).delete()
-    if (code and not seats) or len(seats) >= _capacity(key) or any(same_player(user, seat.user) for seat in seats.values()):
+    if (code and not seats) or len(seats) >= _capacity(key):
         raise FourPlayerErrors.TABLE
+    if any(same_player(user, seat.user) for seat in seats.values()):
+        raise FourPlayerErrors.IDENTITY
     position = min(set(range(_capacity(key))) - set(seats))
     seats[position] = FourPlayerSeat.objects.create(table=table, user=user, position=position)
     if table.host_position not in seats:

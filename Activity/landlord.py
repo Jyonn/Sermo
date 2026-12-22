@@ -3,7 +3,6 @@ import secrets
 from datetime import timedelta
 
 from django.db import transaction
-from django.db.models import Prefetch
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 from smartdjango import Code, Error
@@ -13,13 +12,14 @@ from Activity.game_leaderboard import annual_rankings
 from Activity.landlord_rules import beats, classify, hint
 from Activity.models import LandlordRoundResult, LandlordSeat, LandlordTable
 from Activity.quick_voice import visible_voice
-from Activity.table_activity import ROOM_WAIT, activity_payload, activity_run, eligible, forfeit_scores, new_room, open_campaign_rooms, public_user, room_code, same_player
+from Activity.table_activity import ROOM_WAIT, activity_payload, activity_run, eligible, forfeit_scores, new_room, joinable_tables, public_user, room_code, same_player, waiting_tables
 
 
 @Error.register
 class LandlordErrors:
     CLOSED = Error(_('This space has not opened Dou Dizhu'), code=Code.Forbidden)
     ACCOUNT = Error(_('A verified account is required'), code=Code.Forbidden)
+    IDENTITY = Error(_('This verified identity is already seated'), code=Code.BadRequest)
     TABLE = Error(_('This table is full or no longer available'), code=Code.BadRequest)
     BUSY = Error(_('Finish or leave your current table first'), code=Code.BadRequest)
     TURN = Error(_('It is not your turn'), code=Code.BadRequest)
@@ -304,16 +304,9 @@ class LandlordService:
             seats = cls._seats(table)
             cls._advance(table, seats, now)
             current = cls._table_payload(table, seats, user, now)
-        waiting = LandlordTable.objects.filter(run=run, status__in=cls.BETWEEN_ROUNDS, updated_at__gt=now - cls.WAIT_LIMIT)
-        waiting = waiting.prefetch_related(Prefetch(
-            'seats', queryset=LandlordSeat.objects.select_related('user').defer('hand').order_by('position'),
-        )).order_by('-updated_at')[:30]
         rooms = []
-        for room in waiting:
-            members = {seat.position: seat.user for seat in room.seats.all() if cls.eligible(seat.user)}
-            if 0 < len(members) < 3:
-                host = members.get(room.host_position, next(iter(members.values())))
-                rooms.append(dict(code=room.code, host=cls._public_user(host, user), count=len(members)))
+        if not current or current['status'] == 'abandoned':
+            rooms = waiting_tables(LandlordTable, LandlordSeat.objects.defer('hand'), run, user, now, 3)
         return dict(table=current, rooms=rooms)
 
     @classmethod
@@ -336,15 +329,17 @@ class LandlordService:
                     if code and code != current.code:
                         raise LandlordErrors.BUSY
                     return dict(table=cls._table_payload(current, seats, user, now))
-            table = (open_campaign_rooms(LandlordTable.objects.select_for_update(), run, now).filter(code=code).first()
+            table = (joinable_tables(LandlordTable.objects.select_for_update(), run, now).filter(code=code).first()
                      if code else cls._new_table(run))
-            if table is None or table.status not in cls.BETWEEN_ROUNDS or table.updated_at <= now - cls.WAIT_LIMIT:
+            if table is None:
                 raise LandlordErrors.TABLE
             seats = cls._seats(table)
             for position in [index for index, seat in seats.items() if not cls.eligible(seat.user)]:
                 seats.pop(position).delete()
-            if (code and not seats) or len(seats) >= 3 or any(same_player(user, seat.user) for seat in seats.values()):
+            if (code and not seats) or len(seats) >= 3:
                 raise LandlordErrors.TABLE
+            if any(same_player(user, seat.user) for seat in seats.values()):
+                raise LandlordErrors.IDENTITY
             position = min(set(range(3)) - set(seats))
             seats[position] = LandlordSeat.objects.create(table=table, user=user, position=position)
             if table.host_position not in seats:

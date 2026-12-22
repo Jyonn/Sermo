@@ -31,13 +31,20 @@ class CrossSpaceGamesTests(TestCase):
             self.runs[mode] = [SpaceActivity.objects.create(campaign=campaign, space=space)
                                for space in (self.local, self.foreign)]
 
-    def test_tables_admit_code_only_mark_members_reconnect_and_voice(self):
+    def test_waiting_tables_are_discoverable_across_spaces_with_reconnect_and_voice(self):
         for mode in TABLE_MODES:
             with self.subTest(mode=mode):
                 service = LandlordService if mode == 'landlord' else four_player
                 room = service.act(mode, self.host, {'action': 'create'})['table']
                 code = room['code']
-                self.assertEqual(service.lobby(mode, self.guest)['rooms'], [])
+                waiting, = service.lobby(mode, self.guest)['rooms']
+                self.assertEqual(waiting['code'], code)
+                self.assertEqual(waiting['count'], 1)
+                self.assertTrue(waiting['host']['other_space'])
+                self.assertNotIn('space_id', waiting['host'])
+                self.assertNotIn('Hidden', str(waiting))
+                self.assertNotIn('seats', waiting)
+                self.assertFalse(service.lobby(mode, self.host)['rooms'])
                 self.assertIsNone(service.lobby(mode, self.observer, code)['table'])
                 with self.assertRaises(type(LandlordErrors.ACCOUNT if mode == 'landlord' else FourPlayerErrors.ACCOUNT)):
                     service.act(mode, self.basic, {'action': 'join', 'code': code})
@@ -62,11 +69,16 @@ class CrossSpaceGamesTests(TestCase):
         game = NumberDuelService
         room = game.act('number_duel', self.host, {'action':'create','room_flow':2})
         code = room['code']
+        waiting, = game.lobby('number_duel', self.guest)['rooms']
+        self.assertTrue(waiting['host']['other_space'])
+        self.assertEqual(waiting['code'], code)
+        self.assertFalse(game.lobby('number_duel', self.basic)['rooms'])
         preview = game.lobby('number_duel', self.guest, room_code=code)
         self.assertTrue(preview['room']['other_space'])
         self.assertIsNone(preview['match'])
         guest = game.act('number_duel', self.guest, {'action':'join','room_flow':2,'code':code})
         self.assertTrue(guest['opponent']['other_space'])
+        self.assertFalse(game.lobby('number_duel', self.observer)['rooms'])
         host = game.lobby('number_duel', self.host)['match']
         self.assertTrue(host['opponent']['other_space'])
         self.assertEqual(game.lobby('number_duel', self.guest)['current_code'], code)
@@ -82,6 +94,7 @@ class CrossSpaceGamesTests(TestCase):
         run = self.runs['landlord'][0]
         run.ends_at = timezone.now() - timedelta(seconds=1)
         run.save(update_fields=['ends_at'])
+        self.assertFalse(LandlordService.lobby('landlord', self.guest)['rooms'])
         with self.assertRaises(type(LandlordErrors.TABLE)):
             LandlordService.act('landlord', self.guest, {'action':'join','code':room['code']})
 
@@ -105,7 +118,10 @@ class CrossSpaceGamesTests(TestCase):
             self.assertEqual(reply.status_code, 200, reply.content)
             return reply.json()['body']['table']
         room = act(self.host, action='create')
-        guest = act(self.guest, action='join', code=room['code'])
+        preview = self.client.get('/activities/relay/table', **headers(self.guest))
+        entry, = preview.json()['body']['rooms']
+        self.assertEqual(entry['code'], room['code'])
+        guest = act(self.guest, action='join', code=entry['code'])
         ready = act(self.guest, action='ready', code=room['code'], round=guest['round'],
                     version=guest['version'], value=True)
         self.assertTrue(ready['seats'][ready['your_seat']]['ready'])
@@ -131,6 +147,30 @@ class CrossSpaceGamesTests(TestCase):
             user.email = 'same@example.test'
             user.email_verified_at = timezone.now()
             user.save(update_fields=['email', 'email_verified_at'])
-        room = LandlordService.act('landlord', self.host, {'action':'create'})['table']
-        with self.assertRaises(type(LandlordErrors.TABLE)):
-            LandlordService.act('landlord', self.guest, {'action':'join','code':room['code']})
+        for key, game, errors in (('landlord', LandlordService, LandlordErrors),
+                                  ('relay', four_player, FourPlayerErrors),
+                                  ('number_duel', NumberDuelService, DuelErrors)):
+            data = game.act(key, self.host, {'action': 'create', 'room_flow': 2})
+            code = data.get('table', data)['code']
+            self.assertFalse(game.lobby(key, self.guest)['rooms'])
+            with self.assertRaises(type(errors.IDENTITY)) as raised:
+                game.act(key, self.guest, {'action': 'join', 'code': code, 'room_flow': 2})
+            self.assertIs(raised.exception, errors.IDENTITY)
+
+    def test_only_open_seats_in_the_matching_game_are_listed(self):
+        from Activity.models import FourPlayerTable
+        room = four_player.act('mahjong', self.host, {'action': 'create'})['table']
+        self.assertFalse(four_player.lobby('relay', self.guest)['rooms'])
+        table = FourPlayerTable.objects.filter(code=room['code'])
+        table.update(status='playing')
+        self.assertFalse(four_player.lobby('mahjong', self.guest)['rooms'])
+        table.update(status='waiting', updated_at=timezone.now() - timedelta(minutes=31))
+        self.assertFalse(four_player.lobby('mahjong', self.guest)['rooms'])
+        with self.assertRaises(type(FourPlayerErrors.TABLE)):
+            four_player.act('mahjong', self.guest, {'action': 'join', 'code': room['code']})
+
+        room = LandlordService.act('landlord', self.host, {'action': 'create'})['table']
+        for user in (self.guest, self.observer):
+            LandlordService.act('landlord', user, {'action': 'join', 'code': room['code']})
+        fourth = User.create(self.local, 'Fourth', verified=True)
+        self.assertFalse(LandlordService.lobby('landlord', fourth)['rooms'])

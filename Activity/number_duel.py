@@ -17,7 +17,7 @@ from smartdjango import Code, Error
 
 from Activity.models import ActivityCampaign, NumberDuel, NumberDuelGuess, NumberDuelReward, SpaceActivity
 from Activity.presentation import presentation
-from Activity.table_activity import open_campaign_rooms, eligible, same_player
+from Activity.table_activity import open_campaign_rooms, eligible, public_user, same_player
 from User.models import GrowthEvent, User
 from User.growth import resolve_event_rule
 
@@ -28,6 +28,7 @@ class DuelErrors:
     CLOSED = Error(_('This duel is unavailable or the activity has ended'), code=Code.BadRequest)
     FORBIDDEN = Error(_('This duel does not belong to you'), code=Code.Forbidden)
     ACCOUNT = Error(_('A verified account is required'), code=Code.Forbidden)
+    IDENTITY = Error(_('This verified identity is already seated'), code=Code.BadRequest)
     BUSY = Error(_('Finish or leave your current duel first'), code=Code.BadRequest)
     LOCKED = Error(_('Already submitted; wait for the next round'), code=Code.BadRequest)
     TIER = Error(_('This challenge tier is not available to both players'), code=Code.BadRequest)
@@ -267,7 +268,15 @@ class NumberDuelService:
             cls.expire(selected)
         history = NumberDuel.objects.filter(run__campaign_id=run.campaign_id, status='finished').filter(Q(host=user) | Q(guest=user)).select_related('host', 'guest').order_by('-finished_at')[:8]
         leaders = NumberDuelReward.objects.filter(duel__run__campaign_id=run.campaign_id, user__space_id=user.space_id).values('user_id', 'user__name').annotate(points=Sum('points')).filter(points__gt=0).order_by('-points', 'user_id')[:10]
-        return dict(active=run.is_active(), ends_at=run.ends_at.timestamp() if run.ends_at else None,
+        rooms = []
+        now = timezone.now()
+        if not (current or room_code or match_id) and run.is_active(now) and cls.eligible(user):
+            waiting = (open_campaign_rooms(NumberDuel.objects, run, now)
+                       .filter(status='waiting', guest__isnull=True, deadline__gt=now)
+                       .select_related('host').order_by('-deadline')[:30])
+            rooms = [dict(code=row.code, host=public_user(row.host, user), count=1)
+                     for row in waiting if cls.eligible(row.host) and not same_player(user, row.host)]
+        return dict(rooms=rooms, active=run.is_active(now), ends_at=run.ends_at.timestamp() if run.ends_at else None,
                     daily=cls.daily(user, run), eligible=cls.eligible(user), tiers=cls.tiers(user),
                     max_rounds=cls.MAX_ROUNDS, round_seconds=cls.ROUND_SECONDS, server_time=timezone.now().timestamp(),
                     match=cls.serialize(selected, user) if selected else None,
@@ -321,8 +330,10 @@ class NumberDuelService:
                 return cls.serialize(duel, user)
             if current:
                 raise DuelErrors.BUSY
-            if duel.status != 'waiting' or duel.guest_id or same_player(user, duel.host):
+            if duel.status != 'waiting' or duel.guest_id:
                 raise DuelErrors.CLOSED
+            if same_player(user, duel.host):
+                raise DuelErrors.IDENTITY
             if not cls.eligible(duel.host):
                 raise DuelErrors.ACCOUNT
             if action == 'preview':

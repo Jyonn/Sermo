@@ -2,7 +2,9 @@
 import re
 import secrets
 
-from django.db.models import Q
+from datetime import timedelta
+
+from django.db.models import Count, Prefetch, Q
 from Activity.models import SpaceActivity
 from Activity.presentation import presentation
 
@@ -51,6 +53,31 @@ def open_campaign_rooms(rows, run, now):
     """Only active runs of the same game campaign are discoverable/joinable."""
     return rows.filter(run__campaign_id=run.campaign_id, run__claimed_at__lte=now).filter(
         Q(run__ends_at__isnull=True) | Q(run__ends_at__gt=now))
+
+
+def joinable_tables(rows, run, now):
+    return open_campaign_rooms(rows, run, now).filter(
+        status__in=BETWEEN_ROUNDS, updated_at__gt=now - timedelta(seconds=ROOM_WAIT))
+
+
+def waiting_tables(model, seats, run, viewer, now, capacity, *, include_mode=False):
+    available = (joinable_tables(model.objects, run, now)
+                 .only('code', 'host_position', 'mode')
+                 .annotate(seat_count=Count('seats'))
+                 .filter(seat_count__gt=0, seat_count__lt=capacity)
+                 .prefetch_related(Prefetch('seats', queryset=seats.select_related('user').order_by('position')))
+                 .order_by('-updated_at', '-pk')[:30])
+    rooms = []
+    for table in available:
+        members = {seat.position: seat.user for seat in table.seats.all() if eligible(seat.user)}
+        if not members or len(members) >= capacity or any(same_player(viewer, u) for u in members.values()):
+            continue
+        host = members.get(table.host_position, next(iter(members.values())))
+        summary = dict(code=table.code, host=public_user(host, viewer), count=len(members))
+        if include_mode:
+            summary['mode'] = table.mode
+        rooms.append(summary)
+    return rooms
 
 
 def same_player(first, second):
