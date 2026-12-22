@@ -59,7 +59,7 @@ def same_player(first, second):
     if first.pk == second.pk:
         return True
     if (first.phone and second.phone and first.phone_verified_at and second.phone_verified_at
-            and second.phone in account_switch_phone_variants(first.phone)):
+            and account_switch_phone_variants(first.phone) & account_switch_phone_variants(second.phone)):
         return True
     return bool(first.email and second.email and first.email_verified_at and second.email_verified_at
                 and first.email.lower() == second.email.lower())
