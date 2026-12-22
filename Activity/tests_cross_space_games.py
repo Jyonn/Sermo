@@ -94,3 +94,43 @@ class CrossSpaceGamesTests(TestCase):
             rank = LandlordService.leaderboard('landlord', person, None)
             self.assertEqual(rank['mine']['games'], 1)
             self.assertEqual([row['member']['user_id'] for row in rank['rows']], [person.pk])
+
+    def test_http_cross_space_reconnect_and_ready_action(self):
+        from utils.auth import get_login_token
+        def headers(person):
+            return {'HTTP_AUTHORIZATION':'Bearer ' + get_login_token(person)['auth']}
+        def act(person, **data):
+            reply = self.client.post('/activities/relay/table', data, content_type='application/json',
+                                     **headers(person))
+            self.assertEqual(reply.status_code, 200, reply.content)
+            return reply.json()['body']['table']
+        room = act(self.host, action='create')
+        guest = act(self.guest, action='join', code=room['code'])
+        ready = act(self.guest, action='ready', code=room['code'], round=guest['round'],
+                    version=guest['version'], value=True)
+        self.assertTrue(ready['seats'][ready['your_seat']]['ready'])
+        reply = self.client.get('/activities/relay/table', **headers(self.guest))
+        self.assertEqual(reply.status_code, 200)
+        self.assertEqual(reply.json()['body']['table']['code'], room['code'])
+
+    def test_duel_daily_quota_follows_member_and_not_host_space(self):
+        from Activity.models import NumberDuel, NumberDuelReward
+        duel = NumberDuel.objects.create(run=self.runs['number_duel'][0], host=self.host, guest=self.guest,
+            code='ABCDEFGH', status='finished', deadline=timezone.now(), finished_at=timezone.now())
+        NumberDuelReward.objects.create(duel=duel, user=self.guest, opponent=self.host,
+                                        date=NumberDuelService.day(), points=10, reason='rewarded', counted=True)
+        daily = NumberDuelService.daily(self.guest, self.runs['number_duel'][1])
+        self.assertEqual((daily['matches'], daily['points']), (1, 10))
+        lobby = NumberDuelService.lobby('number_duel', self.guest)
+        self.assertTrue(lobby['history'][0]['other_space'])
+        self.assertEqual(lobby['leaders'][0]['user_id'], self.guest.pk)
+        self.assertEqual(NumberDuelService.lobby('number_duel', self.host)['leaders'], [])
+
+    def test_same_verified_email_cannot_take_a_second_seat(self):
+        for user in (self.host, self.guest):
+            user.email = 'same@example.test'
+            user.email_verified_at = timezone.now()
+            user.save(update_fields=['email', 'email_verified_at'])
+        room = LandlordService.act('landlord', self.host, {'action':'create'})['table']
+        with self.assertRaises(type(LandlordErrors.TABLE)):
+            LandlordService.act('landlord', self.guest, {'action':'join','code':room['code']})
