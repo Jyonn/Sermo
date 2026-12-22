@@ -1022,16 +1022,21 @@ class Message(models.Model):
                 reference = cls._parse_payload(normalized_content)
                 if reference.get('kind') == 'number_duel_room':
                     from Activity.models import NumberDuel
-                    if not NumberDuel.objects.filter(code=reference.get('room_code'), run__space=user.space,
-                                                     run__campaign__key=reference.get('activity_key')).exists():
+                    from Activity.table_activity import activity_run
+                    run = activity_run(reference.get('activity_key'), user, ('number_duel',))
+                    if not run or not NumberDuel.objects.filter(code=reference.get('room_code'),
+                            run__campaign_id=run.campaign_id).filter(
+                                Q(run=run) | Q(host=user) | Q(guest=user)).exists():
                         raise MessageErrors.PAYLOAD_INVALID
                 elif reference.get('kind') in ('landlord_room', 'table_room'):
                     from Activity.models import FourPlayerTable, LandlordTable
-                    from Activity.table_activity import BETWEEN_ROUNDS, ROOM_WAIT, eligible
+                    from Activity.table_activity import BETWEEN_ROUNDS, FOUR_PLAYER_MODES, ROOM_WAIT, activity_run, eligible
                     model = LandlordTable if reference['kind'] == 'landlord_room' else FourPlayerTable
-                    if (not eligible(user) or not model.objects.filter(
-                            code=reference.get('room_code'), run__space=user.space, seats__user=user,
-                            run__campaign__key=reference.get('activity_key'), status__in=BETWEEN_ROUNDS,
+                    run = activity_run(reference.get('activity_key'), user,
+                                       ('landlord',) if model is LandlordTable else FOUR_PLAYER_MODES)
+                    if (not run or not eligible(user) or not model.objects.filter(
+                            code=reference.get('room_code'), run__campaign_id=run.campaign_id, seats__user=user,
+                            status__in=BETWEEN_ROUNDS,
                             updated_at__gt=timezone.now() - datetime.timedelta(seconds=ROOM_WAIT)).exists()):
                         raise MessageErrors.PAYLOAD_INVALID
             if message_type in (15, 16, 17, 18):
@@ -1973,13 +1978,16 @@ class Message(models.Model):
             ).first()
             room = None
             activity_run = SpaceActivity.objects.filter(campaign=campaign, space=viewer.space).first() if campaign and viewer else None
-            if reference.get('kind') == 'number_duel_room' and viewer and campaign:
+            if reference.get('kind') == 'number_duel_room' and activity_run:
                 from Activity.models import NumberDuel
                 from Activity.number_duel import NumberDuelService
                 duel = NumberDuel.objects.select_related('host', 'guest').filter(
-                    code=reference.get('room_code'), run__space=viewer.space, run__campaign=campaign).first()
-                if duel:
-                    room = NumberDuelService.room_summary(duel)
+                    code=reference.get('room_code'), run__campaign=campaign).first()
+                if duel and (duel.run_id == activity_run.pk or viewer.pk in (duel.host_id, duel.guest_id)
+                             or (activity_run.is_active() and NumberDuelService.eligible(viewer)
+                                 and duel.run.is_active() and duel.status == 'waiting'
+                                 and NumberDuelService.eligible(duel.host))):
+                    room = NumberDuelService.room_summary(duel, viewer)
             return dict(
                 kind='activity',
                 **({'room_code': room['code'], 'duel_room': room} if room else {}),

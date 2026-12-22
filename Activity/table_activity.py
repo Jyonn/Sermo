@@ -2,6 +2,7 @@
 import re
 import secrets
 
+from django.db.models import Q
 from Activity.models import SpaceActivity
 from Activity.presentation import presentation
 
@@ -46,8 +47,29 @@ def new_room(model, **fields):
             return model.objects.create(code=code, **fields)
 
 
-def public_user(user):
-    return user.dictify('user_id', 'name', 'avatar_uri')
+def open_campaign_rooms(rows, run, now):
+    """Only active runs of the same game campaign are discoverable/joinable."""
+    return rows.filter(run__campaign_id=run.campaign_id, run__claimed_at__lte=now).filter(
+        Q(run__ends_at__isnull=True) | Q(run__ends_at__gt=now))
+
+
+def same_player(first, second):
+    """Two space identities with the same verified contact cannot take two seats."""
+    from User.models import account_switch_phone_variants
+    if first.pk == second.pk:
+        return True
+    if (first.phone and second.phone and first.phone_verified_at and second.phone_verified_at
+            and second.phone in account_switch_phone_variants(first.phone)):
+        return True
+    return bool(first.email and second.email and first.email_verified_at and second.email_verified_at
+                and first.email.lower() == second.email.lower())
+
+
+def public_user(user, viewer=None):
+    result = user.dictify('user_id', 'name', 'avatar_uri')
+    if viewer is not None:
+        result['other_space'] = user.space_id != viewer.space_id
+    return result
 
 
 def activity_payload(campaign, user, run):

@@ -13,7 +13,7 @@ from Activity.game_leaderboard import annual_rankings
 from Activity.landlord_rules import beats, classify, hint
 from Activity.models import LandlordRoundResult, LandlordSeat, LandlordTable
 from Activity.quick_voice import visible_voice
-from Activity.table_activity import ROOM_WAIT, activity_payload, activity_run, eligible, forfeit_scores, new_room, public_user, room_code
+from Activity.table_activity import ROOM_WAIT, activity_payload, activity_run, eligible, forfeit_scores, new_room, open_campaign_rooms, public_user, room_code, same_player
 
 
 @Error.register
@@ -72,7 +72,7 @@ class LandlordService:
             turn=table.turn, landlord=table.landlord, winner=table.winner, hand=own.hand,
             forfeited_position=table.forfeited_position, last_cards=table.last_cards,
             ready_count=len(seats), seats=[
-                dict(position=position, member=cls._public_user(seat.user), remaining=len(seat.hand), won=seat.won,
+                dict(position=position, member=cls._public_user(seat.user, user), remaining=len(seat.hand), won=seat.won,
                      doubled=seat.doubled, trustee=seat.trustee, score=seat.score, ready=seat.ready)
                 for position, seat in seats.items()
             ],
@@ -277,7 +277,7 @@ class LandlordService:
 
     @classmethod
     def _active(cls, run, user):
-        return LandlordTable.objects.select_for_update().filter(run=run, seats__user=user, status__in=cls.LIVE).first()
+        return LandlordTable.objects.select_for_update().filter(run__campaign_id=run.campaign_id, seats__user=user, status__in=cls.LIVE).first()
 
     @classmethod
     def _code(cls, value):
@@ -297,7 +297,7 @@ class LandlordService:
         if not cls.eligible(user):
             raise LandlordErrors.ACCOUNT
         now = timezone.now()
-        tables = LandlordTable.objects.select_for_update().filter(run=run, seats__user=user)
+        tables = LandlordTable.objects.select_for_update().filter(run__campaign_id=run.campaign_id, seats__user=user)
         table = tables.filter(code=cls._code(code)).first() if code else tables.filter(status__in=cls.LIVE).first()
         current = None
         if table:
@@ -313,7 +313,7 @@ class LandlordService:
             members = {seat.position: seat.user for seat in room.seats.all() if cls.eligible(seat.user)}
             if 0 < len(members) < 3:
                 host = members.get(room.host_position, next(iter(members.values())))
-                rooms.append(dict(code=room.code, host=cls._public_user(host), count=len(members)))
+                rooms.append(dict(code=room.code, host=cls._public_user(host, user), count=len(members)))
         return dict(table=current, rooms=rooms)
 
     @classmethod
@@ -336,14 +336,14 @@ class LandlordService:
                     if code and code != current.code:
                         raise LandlordErrors.BUSY
                     return dict(table=cls._table_payload(current, seats, user, now))
-            table = (LandlordTable.objects.select_for_update().filter(run=run, code=code).first()
+            table = (open_campaign_rooms(LandlordTable.objects.select_for_update(), run, now).filter(code=code).first()
                      if code else cls._new_table(run))
             if table is None or table.status not in cls.BETWEEN_ROUNDS or table.updated_at <= now - cls.WAIT_LIMIT:
                 raise LandlordErrors.TABLE
             seats = cls._seats(table)
             for position in [index for index, seat in seats.items() if not cls.eligible(seat.user)]:
                 seats.pop(position).delete()
-            if len(seats) >= 3:
+            if (code and not seats) or len(seats) >= 3 or any(same_player(user, seat.user) for seat in seats.values()):
                 raise LandlordErrors.TABLE
             position = min(set(range(3)) - set(seats))
             seats[position] = LandlordSeat.objects.create(table=table, user=user, position=position)
@@ -356,7 +356,7 @@ class LandlordService:
             return dict(table=cls._table_payload(table, seats, user, now))
         if action not in ('bid', 'double', 'trustee', 'play', 'pass', 'leave', 'ready', 'start', 'mode'):
             raise LandlordErrors.INVALID
-        table = LandlordTable.objects.select_for_update().filter(run=run, seats__user=user, code=cls._code(data.get('code'))).first()
+        table = LandlordTable.objects.select_for_update().filter(run__campaign_id=run.campaign_id, seats__user=user, code=cls._code(data.get('code'))).first()
         if table is None:
             raise LandlordErrors.TABLE
         seats = cls._seats(table)

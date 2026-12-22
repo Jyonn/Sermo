@@ -11,7 +11,7 @@ from Activity import holdem, mahjong, relay, shuangkou
 from Activity.card_game import FORCED_PASS_TIME
 from Activity.models import FourPlayerResult, FourPlayerSeat, FourPlayerTable
 from Activity.table_activity import (BETWEEN_ROUNDS, FOUR_PLAYER_MODES, ROOM_WAIT, activity_run, eligible,
-                                     forfeit_scores, new_room, public_user, room_code)
+                                     forfeit_scores, new_room, open_campaign_rooms, public_user, room_code, same_player)
 
 
 @Error.register
@@ -126,7 +126,7 @@ def _snapshot(key, table, seats, user, now):
                 quick_voice=visible_voice(table, [seat.user_id for seat in seats.values() if eligible(seat.user)], user.pk, now),
                 deadline=table.deadline.timestamp() if table.deadline else None,
                 can_start=table.status in BETWEEN_ROUNDS and own.position == table.host_position and _can_start(key, seats),
-                seats=[dict(position=seat.position, member=public_user(seat.user), ready=seat.ready, trustee=seat.trustee,
+                seats=[dict(position=seat.position, member=public_user(seat.user, user), ready=seat.ready, trustee=seat.trustee,
                             remaining=len(board['hands'][seat.position]) if _in_round(board, seat) else 0,
                             score=(board.get('totals', board['scores']) if table.status == 'finished'
                                    else board['scores'])[seat.position] if _in_round(board, seat)
@@ -217,7 +217,7 @@ def _tick(key, table, seats, now):
 
 
 def _active(run, user):
-    return FourPlayerTable.objects.select_for_update().filter(run=run, seats__user=user, status__in=LIVE).first()
+    return FourPlayerTable.objects.select_for_update().filter(run__campaign_id=run.campaign_id, seats__user=user, status__in=LIVE).first()
 
 
 @transaction.atomic
@@ -226,7 +226,7 @@ def lobby(key, user, code=None):
     mode = run.campaign.config['mode']
     now = timezone.now()
     if code:
-        table = FourPlayerTable.objects.select_for_update().filter(run=run, seats__user=user, code=_code(code)).first()
+        table = FourPlayerTable.objects.select_for_update().filter(run__campaign_id=run.campaign_id, seats__user=user, code=_code(code)).first()
     else:
         table = _active(run, user)
     current = None
@@ -244,7 +244,7 @@ def lobby(key, user, code=None):
             members = {seat.position: seat.user for seat in room.seats.all() if eligible(seat.user)}
             if members:
                 rooms.append(dict(code=room.code, mode=room.mode, count=len(members),
-                                  host=public_user(members.get(room.host_position, next(iter(members.values()))))))
+                                  host=public_user(members.get(room.host_position, next(iter(members.values()))), user)))
     return dict(table=current, rooms=rooms)
 
 
@@ -257,14 +257,14 @@ def _join(key, run, user, code, now):
             if code and code != current.code:
                 raise FourPlayerErrors.BUSY
             return current, seats
-    table = (FourPlayerTable.objects.select_for_update().filter(run=run, code=code).first()
+    table = (open_campaign_rooms(FourPlayerTable.objects.select_for_update(), run, now).filter(code=code).first()
              if code else new_room(FourPlayerTable, run=run, mode=ENGINES[key].MODES[0]))
     if not table or table.status not in BETWEEN_ROUNDS or table.updated_at <= now - WAIT:
         raise FourPlayerErrors.TABLE
     seats = _seats(table)
     for position in [item for item, seat in seats.items() if not eligible(seat.user)]:
         seats.pop(position).delete()
-    if len(seats) >= _capacity(key):
+    if (code and not seats) or len(seats) >= _capacity(key) or any(same_player(user, seat.user) for seat in seats.values()):
         raise FourPlayerErrors.TABLE
     position = min(set(range(_capacity(key))) - set(seats))
     seats[position] = FourPlayerSeat.objects.create(table=table, user=user, position=position)
@@ -314,7 +314,7 @@ def act(key, user, data):
     if action in ('create', 'join'):
         table, seats = _join(key, run, user, _code(data.get('code')) if action == 'join' else None, now)
         return dict(table=_snapshot(key, table, seats, user, now))
-    table = FourPlayerTable.objects.select_for_update().filter(run=run, code=_code(data.get('code')), seats__user=user).first()
+    table = FourPlayerTable.objects.select_for_update().filter(run__campaign_id=run.campaign_id, code=_code(data.get('code')), seats__user=user).first()
     if not table:
         raise FourPlayerErrors.TABLE
     seats = _seats(table)

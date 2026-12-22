@@ -14,6 +14,14 @@ COMMON_PHRASES = ('hello', 'wait', 'good_play', 'close', 'thanks', 'next_round')
 CARD_PHRASES = ('good_hand', 'your_turn')
 EXTRA_PHRASES = {**dict.fromkeys(TABLE_MODES, (*CARD_PHRASES, 'hurry', 'well_played', 'my_bad')),
                  'number_duel': ('your_call', 'your_guess')}
+GAME_PHRASES = {
+    'landlord': ('landlord_rocket', 'landlord_good_play', 'landlord_take_your_time', 'landlord_close'),
+    'shuangkou': ('shuangkou_teamwork', 'shuangkou_good_combo', 'shuangkou_take_your_time', 'shuangkou_close'),
+    'mahjong': ('mahjong_good_tile', 'mahjong_good_call', 'mahjong_take_your_time', 'mahjong_close'),
+    'relay': ('relay_good_chain', 'relay_good_color', 'relay_take_your_time', 'relay_close'),
+    'holdem': ('holdem_good_hand', 'holdem_nice_read', 'holdem_take_your_time', 'holdem_close'),
+    'number_duel': ('duel_close_guess', 'duel_good_deduction', 'duel_take_your_time', 'duel_rematch'),
+}
 REACTIONS = ('egg', 'applause', 'tea')
 LIFETIME = 8
 COOLDOWN = 3
@@ -75,14 +83,14 @@ def room_members(mode, run, code, user):
     from Activity.table_activity import eligible
 
     if mode == 'number_duel':
-        room = NumberDuel.objects.select_for_update().filter(run=run, code=code).filter(
+        room = NumberDuel.objects.select_for_update().filter(run__campaign_id=run.campaign_id, code=code).filter(
             Q(host=user) | Q(guest=user),
         ).first()
         people = (room.host, room.guest) if room else ()
         return room, [person.pk for person in people if person and NumberDuelService.eligible(person)]
 
     model = LandlordTable if mode == 'landlord' else FourPlayerTable
-    room = model.objects.select_for_update().filter(run=run, code=code, seats__user=user).first()
+    room = model.objects.select_for_update().filter(run__campaign_id=run.campaign_id, code=code, seats__user=user).first()
     people = room.seats.select_related('user').all() if room else ()
     return room, [seat.user_id for seat in people if eligible(seat.user)]
 
@@ -99,7 +107,7 @@ def send_voice(key, user, data):
     reaction = data.get('reaction')
     if reaction is None:
         phrase = data.get('phrase')
-        if phrase not in (*COMMON_PHRASES, *EXTRA_PHRASES[mode]):
+        if phrase not in (*COMMON_PHRASES, *EXTRA_PHRASES[mode], *GAME_PHRASES[mode]):
             raise QuickVoiceErrors.INVALID
         content = {'phrase': phrase}
     else:

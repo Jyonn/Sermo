@@ -17,7 +17,7 @@ from smartdjango import Code, Error
 
 from Activity.models import ActivityCampaign, NumberDuel, NumberDuelGuess, NumberDuelReward, SpaceActivity
 from Activity.presentation import presentation
-from Activity.table_activity import eligible
+from Activity.table_activity import open_campaign_rooms, eligible, same_player
 from User.models import GrowthEvent, User
 from User.growth import resolve_event_rule
 
@@ -91,7 +91,7 @@ class NumberDuelService:
 
     @classmethod
     def daily(cls, user, run):
-        paid = NumberDuelReward.objects.filter(user=user, duel__run=run, date=cls.day(), counted=True)
+        paid = NumberDuelReward.objects.filter(user=user, duel__run__campaign_id=run.campaign_id, date=cls.day(), counted=True)
         return dict(matches=paid.count(), points=paid.aggregate(total=Sum('points'))['total'] or 0,
                     match_limit=cls.DAILY_MATCHES)
 
@@ -143,7 +143,7 @@ class NumberDuelService:
             duel.practice_reason = 'official'
             return
         # Freeze practice/paid status before taking any points from either account.
-        pair = NumberDuelReward.objects.filter(duel__run=duel.run, date=cls.day(), counted=True,
+        pair = NumberDuelReward.objects.filter(duel__run__campaign_id=duel.run.campaign_id, date=cls.day(), counted=True,
                                               user_id__in=[duel.host_id, duel.guest_id],
                                               opponent_id__in=[duel.host_id, duel.guest_id]).exists()
         duel.practice_reason = 'pair' if pair else 'quota' if any(cls.daily(person, duel.run)['matches'] >= cls.DAILY_MATCHES for person in people) else ''
@@ -194,7 +194,7 @@ class NumberDuelService:
 
     @classmethod
     def current(cls, run, user):
-        rows = NumberDuel.objects.filter(run=run).filter(Q(host=user) | Q(guest=user)).exclude(status='finished').select_related('run', 'host', 'guest')
+        rows = NumberDuel.objects.select_for_update().filter(run__campaign_id=run.campaign_id).filter(Q(host=user) | Q(guest=user)).exclude(status='finished').select_related('run', 'host', 'guest')
         for duel in rows:
             cls.expire(duel)
             if duel.status != 'finished':
@@ -233,7 +233,7 @@ class NumberDuelService:
                     opponent_tier=duel.guest_stake if mine_host else duel.host_stake,
                     deadline=duel.deadline.timestamp(), host=mine_host,
                     quick_voice=visible_voice(duel, room_members, user.pk, timezone.now()),
-                    opponent=dict(user_id=other.id, name=other.name, **other.dictify('avatar_uri', 'avatar_cache_key')) if other else None,
+                    opponent=dict(user_id=other.id, name=other.name, other_space=other.space_id != user.space_id, **other.dictify('avatar_uri', 'avatar_cache_key')) if other else None,
                     own_secret=cls.read_secret(own_secret), opponent_locked=bool(other_secret),
                     opponent_secret=cls.read_secret(other_secret) if done else None,
                     guesses=guesses, outcome=('draw' if not duel.winner_id else 'win' if duel.winner_id == user.id else 'loss') if done else None,
@@ -248,36 +248,44 @@ class NumberDuelService:
         selected = current
         room = None
         if room_code:
-            room = NumberDuel.objects.select_related('run', 'host', 'guest').filter(run=run, code=str(room_code).upper()).first()
+            room = NumberDuel.objects.select_for_update().select_related('run', 'host', 'guest').filter(run__campaign_id=run.campaign_id, code=str(room_code).upper()).first()
             if room is None:
                 raise DuelErrors.CLOSED
             cls.expire(room)
             selected = room if user.id in (room.host_id, room.guest_id) else None
+            if room.run_id != run.pk and not selected and (
+                    not run.is_active() or not room.run.is_active() or not cls.eligible(user) or not cls.eligible(room.host)
+                    or room.status != 'waiting' or room.guest_id):
+                raise DuelErrors.CLOSED
         if match_id:
             try:
-                selected = NumberDuel.objects.select_related('run', 'host', 'guest').get(id=match_id, run=run)
+                selected = NumberDuel.objects.select_for_update().select_related('run', 'host', 'guest').get(id=match_id, run__campaign_id=run.campaign_id)
             except (ValueError, NumberDuel.DoesNotExist, ValidationError):
                 raise DuelErrors.CLOSED
             if user.id not in (selected.host_id, selected.guest_id):
                 raise DuelErrors.FORBIDDEN
             cls.expire(selected)
-        history = NumberDuel.objects.filter(run=run, status='finished').filter(Q(host=user) | Q(guest=user)).select_related('host', 'guest').order_by('-finished_at')[:8]
-        leaders = NumberDuelReward.objects.filter(duel__run=run).values('user_id', 'user__name').annotate(points=Sum('points')).filter(points__gt=0).order_by('-points', 'user_id')[:10]
+        history = NumberDuel.objects.filter(run__campaign_id=run.campaign_id, status='finished').filter(Q(host=user) | Q(guest=user)).select_related('host', 'guest').order_by('-finished_at')[:8]
+        leaders = NumberDuelReward.objects.filter(duel__run__campaign_id=run.campaign_id, user__space_id=user.space_id).values('user_id', 'user__name').annotate(points=Sum('points')).filter(points__gt=0).order_by('-points', 'user_id')[:10]
         return dict(active=run.is_active(), ends_at=run.ends_at.timestamp() if run.ends_at else None,
                     daily=cls.daily(user, run), eligible=cls.eligible(user), tiers=cls.tiers(user),
                     max_rounds=cls.MAX_ROUNDS, round_seconds=cls.ROUND_SECONDS, server_time=timezone.now().timestamp(),
                     match=cls.serialize(selected, user) if selected else None,
-                    room=cls.room_summary(room) if room else None,
+                    room=cls.room_summary(room, user) if room else None,
                     current_code=current.code if current else None,
                     history=[dict(id=str(row.id), code=row.code, opponent=(row.guest.name if row.guest else '') if row.host_id == user.id else row.host.name,
+                                  other_space=(row.guest.space_id != user.space_id if row.host_id == user.pk and row.guest
+                                               else row.host.space_id != user.space_id if row.host_id != user.pk else False),
                                   outcome='draw' if not row.winner_id else 'win' if row.winner_id == user.id else 'loss', reason=row.reason,
                                   finished_at=row.finished_at.timestamp()) for row in history],
                     leaders=[dict(user_id=row['user_id'], name=row['user__name'], points=row['points']) for row in leaders])
 
     @staticmethod
-    def room_summary(duel):
+    def room_summary(duel, viewer=None):
         return dict(code=duel.code, status=duel.status, name=duel.host.name,
-                    guest_name=duel.guest.name if duel.guest else None, stake=duel.stake)
+                    guest_name=duel.guest.name if duel.guest else None, stake=duel.stake,
+                    other_space=bool(viewer and duel.host.space_id != viewer.space_id),
+                    guest_other_space=bool(viewer and duel.guest and duel.guest.space_id != viewer.space_id))
 
     @classmethod
     @transaction.atomic
@@ -305,7 +313,7 @@ class NumberDuelService:
             code = data.get('code')
             if not isinstance(code, str) or not re.fullmatch(r'[A-Z2-9]{8}', code.upper()):
                 raise DuelErrors.INVALID
-            duel = NumberDuel.objects.select_related('run', 'host', 'guest').filter(code=code.upper(), run=run).first()
+            duel = open_campaign_rooms(NumberDuel.objects.select_for_update().select_related('run', 'host', 'guest'), run, timezone.now()).filter(code=code.upper()).first()
             if duel is None or not run.is_active():
                 raise DuelErrors.CLOSED
             cls.expire(duel)
@@ -313,25 +321,25 @@ class NumberDuelService:
                 return cls.serialize(duel, user)
             if current:
                 raise DuelErrors.BUSY
-            if duel.status != 'waiting' or duel.guest_id:
+            if duel.status != 'waiting' or duel.guest_id or same_player(user, duel.host):
                 raise DuelErrors.CLOSED
             if not cls.eligible(duel.host):
                 raise DuelErrors.ACCOUNT
             if action == 'preview':
-                return dict(code=duel.code, stake=duel.stake, name=duel.host.name)
+                return dict(code=duel.code, stake=duel.stake, name=duel.host.name, other_space=duel.host.space_id != user.space_id)
             if data.get('room_flow') != 2:
                 raise DuelErrors.CLOSED
             official_match = user.is_official or duel.host.is_official
             duel.guest, duel.stake = user, 0
             duel.status = 'secrets' if official_match else 'choosing'
             duel.practice_reason = 'official' if official_match else ''
-            duel.deadline = cls.deadline(run, 60 if official_match else 90)
+            duel.deadline = cls.deadline(duel.run, 60 if official_match else 90)
             duel.save(update_fields=['guest', 'status', 'stake', 'practice_reason', 'deadline'])
             return cls.serialize(duel, user)
         if not isinstance(data.get('id'), str):
             raise DuelErrors.CLOSED
         try:
-            duel = NumberDuel.objects.select_related('run', 'host', 'guest').get(id=data.get('id'), run=run)
+            duel = NumberDuel.objects.select_for_update().select_related('run', 'host', 'guest').get(id=data.get('id'), run__campaign_id=run.campaign_id)
         except (ValueError, NumberDuel.DoesNotExist, ValidationError):
             raise DuelErrors.CLOSED
         if user.id not in (duel.host_id, duel.guest_id):
@@ -353,7 +361,7 @@ class NumberDuelService:
             setattr(duel, field, value)
             if duel.host_stake == duel.guest_stake and value in allowed:
                 cls.fund(duel, value)
-                duel.stake, duel.status, duel.deadline = value, 'secrets', cls.deadline(run, 60)
+                duel.stake, duel.status, duel.deadline = value, 'secrets', cls.deadline(duel.run, 60)
             duel.save(update_fields=[field, 'stake', 'status', 'deadline', 'funded', 'scoring_date', 'practice_reason'])
         elif action == 'secret':
             value = validate_digits(data.get('value'))
@@ -366,7 +374,7 @@ class NumberDuelService:
                 raise DuelErrors.CLOSED
             setattr(duel, field, cipher().encrypt(value.encode()).decode())
             if duel.host_secret and duel.guest_secret:
-                duel.status, duel.deadline = 'playing', cls.deadline(run)
+                duel.status, duel.deadline = 'playing', cls.deadline(duel.run)
             duel.save(update_fields=[field, 'status', 'deadline'])
         elif action == 'guess':
             value = validate_digits(data.get('value'))

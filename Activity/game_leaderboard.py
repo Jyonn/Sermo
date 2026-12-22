@@ -36,10 +36,10 @@ def _results(run, start, end):
     mode = run.campaign.config.get('mode')
     if mode == 'number_duel':
         return NumberDuelReward.objects.filter(
-            duel__run=run, counted=True, duel__finished_at__gte=start, duel__finished_at__lt=end,
+            duel__run__campaign_id=run.campaign_id, counted=True, duel__finished_at__gte=start, duel__finished_at__lt=end,
         ), 'points', Q(duel__winner_id=F('user_id'))
     model = LandlordRoundResult if mode == 'landlord' else FourPlayerResult
-    return model.objects.filter(table__run=run, finished_at__gte=start, finished_at__lt=end), 'score', Q(won=True)
+    return model.objects.filter(table__run__campaign_id=run.campaign_id, finished_at__gte=start, finished_at__lt=end), 'score', Q(won=True)
 
 
 def annual_rankings(run, user, year=None, metric='points'):
