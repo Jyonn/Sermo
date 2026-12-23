@@ -1,4 +1,5 @@
 import datetime
+from uuid import UUID, uuid4
 from typing import Optional, Callable
 
 import jwt
@@ -15,7 +16,7 @@ from smartdjango.analyse import get_request, Request as BaseRequest
 from Chat.models import Chat
 from Space.models import Space
 from Sermo.settings import SECRET_KEY
-from User.models import User, RefreshToken
+from User.models import User, RefreshToken, WebPushSubscription
 
 
 class Request(BaseRequest):
@@ -24,6 +25,7 @@ class Request(BaseRequest):
     argument: Obj
     data: Obj
     user: User
+    login_id: UUID
     space: Space
 
 
@@ -100,7 +102,17 @@ def _require_user(func, checker: Optional[Callable[[User], bool]] = None):
         token = _get_authorization_token(request)
         data = decrypt(token, expected_type=Symbols.ACCESS)
 
-        user = User.jwt_login(data['user_id'])
+        # Older access tokens have no device identity. Ask clients to perform
+        # their normal refresh before accepting further authenticated requests.
+        if not data.get('sid'):
+            raise AuthErrors.EXPIRED
+        request.login_id = UUID(data['sid'])
+        user = User.objects.filter(
+            pk=data['user_id'], is_deleted=False, refresh_tokens__login_id=request.login_id,
+            refresh_tokens__revoked_at__isnull=True, refresh_tokens__expires_at__gt=timezone.now(),
+        ).first()
+        if user is None:
+            raise AuthErrors.REVOKED
         request.user = user
         translation.activate(user.language)
 
@@ -139,19 +151,19 @@ def require_platform_admin(func):
     return wrapper
 
 
-def get_login_token(user: User):
-    return _session_payload(user, _issue_refresh_token(user))
+def get_login_token(user: User, request=None):
+    return _session_payload(user, _issue_refresh_token(user, request=request))
 
 
-def _session_payload(user: User, refresh_token: str):
+def _session_payload(user: User, token: RefreshToken):
     access_token, access_payload = _encode_token(
-        user.jwt_json(),
+        dict(user.jwt_json(), sid=str(token.login_id)),
         expire_second=ACCESS_EXPIRE_SECONDS,
         token_type=Symbols.ACCESS,
     )
     return dict(
         auth=access_token,
-        refresh=refresh_token,
+        refresh=_refresh_token_value(token),
         data={**access_payload, **user.dictify('avatar_type', 'avatar_uri', 'avatar_cache_key', 'avatar_frame_style')},
     )
 
@@ -196,13 +208,35 @@ def _refresh_token_value(token: RefreshToken):
     return refresh_token
 
 
-def _issue_refresh_token(user: User, jti=None):
-    token = RefreshToken.objects.create(
+def _client_details(request):
+    # Save coarse product labels only, never the raw agent, IP or device fingerprint.
+    headers = getattr(request, 'headers', {})
+    ua = headers.get('User-Agent', '').lower()
+    platform = next((name for marker, name in (
+        ('ipad', 'iPad'), ('iphone', 'iPhone'), ('android', 'Android'), ('windows', 'Windows'),
+        ('macintosh', 'macOS'), ('mac os x', 'macOS'), ('linux', 'Linux'),
+    ) if marker in ua), '')
+    app = next((name for marker, name in (
+        ('micromessenger', 'WeChat'), ('frienden/', 'Frienden'), ('okhttp', 'Android'),
+        ('edg', 'Edge'), ('opr/', 'Opera'), ('fxios', 'Firefox'), ('firefox/', 'Firefox'),
+        ('crios/', 'Chrome'), ('chrome/', 'Chrome'), ('safari/', 'Safari'),
+    ) if marker in ua), '')
+    origin = headers.get('Origin', '').lower()
+    site = origin.split('://')[-1] if origin in WebPushSubscription.SUPPORTED_WEB_ORIGINS else ''
+    return ' · '.join(dict.fromkeys(filter(None, (platform, app)))), site
+
+
+def _issue_refresh_token(user: User, jti=None, previous=None, request=None):
+    label, site = _client_details(request)
+    return RefreshToken.objects.create(
         user=user,
+        login_id=previous.login_id if previous and previous.login_id else uuid4(),
+        login_at=(previous.login_at or previous.created_at) if previous else timezone.now(),
+        client_label=label or (previous.client_label if previous else ''),
+        login_site=site or (previous.login_site if previous else ''),
         jti=jti or get_random_string(32),
         expires_at=timezone.now() + datetime.timedelta(seconds=REFRESH_EXPIRE_SECONDS),
     )
-    return _refresh_token_value(token)
 
 
 def _renewal_successor_jti(jti, renewal_id):
@@ -212,12 +246,17 @@ def _renewal_successor_jti(jti, renewal_id):
 
 
 @transaction.atomic
-def refresh_login_token(refresh_token: str, renewal_id=None):
+def refresh_login_token(refresh_token: str, renewal_id=None, request=None):
     data = decrypt(refresh_token, expected_type=Symbols.REFRESH)
     jti = data.get(Symbols.JTI)
     if not jti:
         raise AuthErrors.FORMAT(details=_('Missing refresh token id'))
-    tokens = RefreshToken.objects.select_for_update().filter(user_id=data['user_id'])
+    # Removal and rotation must serialize on the same stable row, even when
+    # the previous token has just been replaced by its successor.
+    user = User.objects.select_for_update().filter(pk=data['user_id'], is_deleted=False).first()
+    if user is None:
+        raise AuthErrors.REVOKED
+    tokens = RefreshToken.objects.select_for_update().filter(user=user)
     token = tokens.filter(jti=jti).first()
     if token is None:
         raise AuthErrors.REVOKED
@@ -232,10 +271,12 @@ def refresh_login_token(refresh_token: str, renewal_id=None):
         successor = tokens.filter(jti=successor_jti, revoked_at__isnull=True, expires_at__gt=now).first()
         if successor is None:
             raise AuthErrors.REVOKED
-        return _session_payload(User.index(data['user_id']), _refresh_token_value(successor))
+        if not successor.login_id:
+            successor.login_id = uuid4()
+            successor.save(update_fields=['login_id'])
+        return _session_payload(user, successor)
     token.revoke()
-    user = User.index(data['user_id'])
-    return _session_payload(user, _issue_refresh_token(user, successor_jti))
+    return _session_payload(user, _issue_refresh_token(user, successor_jti, token, request))
 
 
 @transaction.atomic

@@ -114,7 +114,7 @@ class WeChatMiniProgramLoginView(View):
             created=False,
             user=user.json_me(),
             space=user.space.json(),
-            auth=auth.get_login_token(user),
+            auth=auth.get_login_token(user, request),
         )
 
 
@@ -142,7 +142,7 @@ class WeChatMiniProgramOnboardingView(View):
             join_receipt=request.json.join_receipt,
         )
         user.log_login()
-        return dict(created=created, user=user.json_me(), space=user.space.json(), auth=auth.get_login_token(user))
+        return dict(created=created, user=user.json_me(), space=user.space.json(), auth=auth.get_login_token(user, request))
 
 
 class WeChatMiniProgramBindingView(View):
@@ -289,7 +289,7 @@ class PermanentVipCampaignView(View):
 class RefreshView(View):
     @analyse.json(AuthParams.refresh, AuthParams.renewal_id)
     def post(self, request: Request):
-        return auth.refresh_login_token(request.json.refresh, request.json.renewal_id)
+        return auth.refresh_login_token(request.json.refresh, request.json.renewal_id, request)
 
 
 class LogoutView(View):
@@ -328,7 +328,7 @@ class AccountSwitchExchangeView(View):
     def post(self, request: Request):
         user = AccountSwitchTicket.exchange(request.json.ticket)
         user.log_login()
-        return dict(space=user.space.json(), auth=auth.get_login_token(user))
+        return dict(space=user.space.json(), auth=auth.get_login_token(user, request))
 
 
 class PrivateAccountView(View):
@@ -685,6 +685,7 @@ class WebPushSubscriptionView(View):
             user_agent=request.META.get('HTTP_USER_AGENT', ''),
             restore_only=request.json.restore_only,
             previous_endpoint=request.json.previous_endpoint,
+            login_id=request.login_id,
         )
         return subscription.json() if subscription else OK
 
@@ -719,7 +720,7 @@ class PasswordView(View):
                                old_password=request.json.old_password,
                                challenge_id=request.json.challenge_id, code=request.json.code,
                                reset_token=request.json.reset_token)
-        return dict(has_password=user.has_password, auth=auth.get_login_token(user))
+        return dict(has_password=user.has_password, auth=auth.get_login_token(user, request))
 
 
 class PasswordVerifyView(View):

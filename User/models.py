@@ -1906,6 +1906,11 @@ class UserEmojiUsage(models.Model):
 
 
 class RefreshToken(models.Model):
+    # Stable for one login across rotations. Pre-upgrade credentials start unlabelled.
+    login_id = models.UUIDField(null=True, db_index=True)
+    login_at = models.DateTimeField(null=True)
+    client_label = models.CharField(max_length=72, null=True)
+    login_site = models.CharField(max_length=80, null=True)
     user = models.ForeignKey(
         User,
         on_delete=models.CASCADE,
@@ -2452,6 +2457,7 @@ class NotificationDeliveryStatusChoice(Choice):
 
 
 class WebPushSubscription(models.Model):
+    login_id = models.UUIDField(null=True)
     ACTIVE_LEASE_DAYS = 45
     CANONICAL_WEB_ORIGIN = 'https://sermo.jyonn.space'
     SUPPORTED_WEB_ORIGINS = frozenset({CANONICAL_WEB_ORIGIN, 'https://sermo.6-79.cn', 'https://frienden.jyonn.space', 'https://frienden.6-79.cn'})
@@ -2488,6 +2494,7 @@ class WebPushSubscription(models.Model):
         user_agent: str = '',
         restore_only: bool = False,
         previous_endpoint: str = '',
+        login_id=None,
     ):
         normalized_endpoint = (endpoint or '').strip()
         if not normalized_endpoint or not p256dh or not auth or not origin:
@@ -2501,6 +2508,10 @@ class WebPushSubscription(models.Model):
         )
         with transaction.atomic():
             User.objects.select_for_update().get(pk=user.pk)
+            if login_id and not RefreshToken.objects.filter(
+                user=user, login_id=login_id, revoked_at__isnull=True, expires_at__gt=timezone.now(),
+            ).exists():
+                return None
             current = cls.objects.filter(user=user, endpoint_digest=endpoint_digest).first()
             previous = cls.objects.filter(user=user, endpoint=previous_endpoint).first() if previous_endpoint else None
             if current and current.invalidated_at:
@@ -2518,6 +2529,7 @@ class WebPushSubscription(models.Model):
                     auth=auth.strip(),
                     origin=normalized_origin,
                     user_agent=(user_agent or '')[:255],
+                    login_id=login_id,
                     enabled=is_supported_origin and invalidated_at is None,
                     invalidated_at=invalidated_at,
                     opted_in=True,

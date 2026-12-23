@@ -237,7 +237,7 @@ class SpaceJoinView(View):
         user.log_login(ip=_extract_client_ip(request))
         return dict(
             space=space.json(),
-            auth=auth.get_login_token(user),
+            auth=auth.get_login_token(user, request),
         )
 
 
@@ -841,5 +841,5 @@ class SpaceOfficialLoginExchangeView(View):
         user.log_login(ip=_extract_client_ip(request))
         return dict(
             space=user.space.json(),
-            auth=auth.get_login_token(user),
+            auth=auth.get_login_token(user, request),
         )

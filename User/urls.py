@@ -1,4 +1,5 @@
 from django.urls import path
+from User.login_devices import LoginDevicesView, RemoveLoginDeviceView
 from User.quick_actions import ChatQuickActionsView
 from User.interface_preferences import InterfacePreferencesView
 from User.home_city_views import HomeCityLocationView, HomeCityView, HomeCityWeatherView
@@ -174,6 +175,8 @@ urlpatterns = [
     path('me/permanent-vip', PermanentVipCampaignView.as_view(), name='permanent vip campaign'),
     path('refresh', RefreshView.as_view(), name='token refresh'),
     path('logout', LogoutView.as_view(), name='token revoke'),
+    path('me/login-devices', LoginDevicesView.as_view()),
+    path('me/login-devices/<uuid:login_id>', RemoveLoginDeviceView.as_view()),
     path('me/switch-accounts', AccountSwitchListView.as_view(), name='account switch list'),
     path('me/switch-account', AccountSwitchTicketView.as_view(), name='account switch ticket'),
     path('switch-account/exchange', AccountSwitchExchangeView.as_view(), name='account switch exchange'),
