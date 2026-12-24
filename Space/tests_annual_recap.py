@@ -17,8 +17,9 @@ from utils.auth import get_login_token, get_space_login_token
 
 class AnnualRecapTests(TestCase):
     def setUp(self):
-        cache.delete(f'letter:totals:2026:{CUTOFF.isoformat()}')
         self.space = Space.objects.create(name='Recap', slug='recap', email='recap@example.test')
+        for key in (self.space.pk, 'site'):
+            cache.delete(f'letter:collective:{CUTOFF.isoformat()}:{key}')
         self.user = User.create(self.space, 'Member')
         self.chat = Chat.objects.create(space=self.space, chat_type=ChatTypeChoice.GROUP, created_by=self.user)
         ChatMember.objects.create(chat=self.chat, user=self.user, status=ChatMemberStatusChoice.ACTIVE)
@@ -70,6 +71,25 @@ class AnnualRecapTests(TestCase):
         self.assertEqual(result['chat_activity']['busiest_day'], {'date': '2026-12-23', 'count': 1})
         self.assertEqual(result['space_totals'], {'messages': 2, 'speakers': 2, 'chats': 1})
         self.assertTrue(all(all(page['fields'].values()) for page in result['pages']))
+
+    def test_collective_pages_have_independent_scopes_and_no_private_text(self):
+        other = Space.objects.create(name='Elsewhere', slug='elsewhere', email='other@example.test')
+        stranger = User.create(other, 'Stranger')
+        chat = Chat.objects.create(space=other, chat_type=ChatTypeChoice.GROUP, created_by=stranger)
+        Message.objects.all().update(created_at=START - timedelta(days=1))
+        for who, where, when in [(self.user, self.chat, START), (stranger, chat, START),
+                                 (stranger, chat, CUTOFF - timedelta(seconds=1)), (stranger, chat, CUTOFF)]:
+            msg = Message.objects.create(user=who, chat=where, type=MessageTypeChoice.TEXT, content='not public')
+            Message.objects.filter(pk=msg.pk).update(created_at=when)
+        report = summarize(self.user, now=CUTOFF)
+        self.assertEqual(report['site_totals'], {'messages': 3, 'spaces': 2})
+        for scope, days, count in [('site_pages', 2, 3), ('space_pages', 1, 1)]:
+            pages = {p['id']: p['fields'] for p in report[scope]}
+            self.assertEqual(pages['calendar']['sharedDays'], days)
+            self.assertEqual(pages['postbag'], {'texts': count})
+            self.assertNotIn('souvenirs', pages)
+            self.assertNotIn('not public', str(pages))
+            self.assertNotIn('Stranger', str(pages))
 
     def test_recipient_only_snapshot_and_access_revocation(self):
         SpaceFeatureGrant.set_granted(self.space, SpaceFeatureKeyChoice.ANNUAL_RECAP, True, 'root@example.test')

@@ -9,7 +9,7 @@ from django.utils import timezone
 
 from Chat.models import Chat, ChatMemberStatusChoice, ChatPurposeChoice, ChatTypeChoice
 from Message.models import Message, MessageTypeChoice
-from Square.models import Statement, StatementComment, StatementLike
+from Square.models import Statement, StatementComment, StatementLike, StatementVisibilityChoice
 from Sticker.models import ManagedResource, StickerAsset, StickerSeries
 from Activity.models import FourPlayerResult, LandlordRoundResult
 from Chat.voice_models import VoiceCall, GroupVoiceParticipant
@@ -154,12 +154,45 @@ def personal_pages(user, end, report):
     return pages
 
 
-def community_totals(messages, end):
-    # Only cache anonymous totals, never a member's report or their sticker URLs.
-    key = f'letter:totals:{YEAR}:{end.isoformat()}'
-    def aggregate():
-        return messages.aggregate(messages=Count('id'), spaces=Count('chat__space_id', distinct=True))
-    return cache.get_or_set(key, aggregate, 3600) if end == CUTOFF else aggregate()
+def community_report(messages, end, wall_clock, *, space_id=None):
+    """A short opening and independent, anonymous chapters for each audience."""
+    if space_id:
+        totals = messages.aggregate(messages=Count('id'), speakers=Count('user_id', distinct=True),
+                                    chats=Count('chat_id', distinct=True))
+    else:
+        totals = messages.aggregate(messages=Count('id'), spaces=Count('chat__space_id', distinct=True))
+    pages = []
+
+    def page(key, **values):
+        fields = {k: v for k, v in values.items() if v}
+        if fields:
+            pages.append({'id': key, 'fields': fields})
+
+    if totals['messages']:
+        daily = list(messages.order_by().annotate(day=TruncDate(wall_clock, tzinfo=datetime_timezone.utc))
+                     .values('day').annotate(total=Count('id')).order_by('-total', 'day'))
+        if daily:
+            page('calendar', sharedDays=len(daily), sharedDate=daily[0]['day'].isoformat(), sharedPeak=daily[0]['total'])
+        formats = dict.fromkeys(MESSAGE_FORMATS.values(), 0)
+        for row in messages.order_by().values('type').annotate(total=Count('id')):
+            formats[MESSAGE_FORMATS[row['type']]] += row['total']
+        page('postbag', texts=formats['text'], voices=formats['audio'], files=formats['file'])
+        page('souvenirs', photos=formats['image'], videos=formats['video'],
+             stickers=formats['sticker'], cards=formats['share'])
+
+    scope = {'space_id': space_id} if space_id else {}
+    friendships = Friendship.objects.filter(
+        **scope, status=FriendshipStatusChoice.ACCEPTED, is_system_locked=False,
+        user_low__is_deleted=False, user_high__is_deleted=False, responded_at__gte=START, responded_at__lt=end,
+    )
+    public = Statement.objects.filter(
+        **scope, space__group_square_enabled=True, is_deleted=False, visibility=StatementVisibilityChoice.PUBLIC,
+        created_at__gte=START, created_at__lt=end,
+    )
+    page('gathering', bonds=friendships.count(), publicPosts=public.count(),
+         publicLikes=StatementLike.objects.filter(statement__in=public, created_at__gte=START,
+                                                  created_at__lt=end).exclude(user_id=F('statement__user_id')).count())
+    return totals, pages
 
 
 def summarize(user, *, now=None, request=None, personal_only=False):
@@ -225,9 +258,17 @@ def summarize(user, *, now=None, request=None, personal_only=False):
     }
     report['pages'] = personal_pages(user, end, report)
     if not personal_only:
-        totals = space_messages.aggregate(messages=Count('id'), speakers=Count('user_id', distinct=True),
-                                          chats=Count('chat_id', distinct=True))
+        def collective(rows, space_id=None):
+            def compute():
+                return community_report(rows, end, wall_clock, space_id=space_id)
+            # Cache anonymous aggregates only. Keep the public sticker URL request-local.
+            if end != CUTOFF:
+                return compute()
+            return cache.get_or_set(f'letter:collective:{end.isoformat()}:{space_id or "site"}', compute, 3600)
+
+        totals, space_pages = collective(space_messages, user.space_id)
+        site_totals, site_pages = collective(messages)
         report.update(space_message_count=totals['messages'], space_totals=totals,
                       favorite_public_sticker=favorite_public_sticker(space_messages, request),
-                      site_totals=community_totals(messages, end))
+                      site_totals=site_totals, space_pages=space_pages, site_pages=site_pages)
     return report
