@@ -62,14 +62,16 @@ def joinable_tables(rows, run, now):
 
 def waiting_tables(model, seats, run, viewer, now, capacity, *, include_mode=False):
     available = (joinable_tables(model.objects, run, now)
-                 .only('code', 'host_position', 'mode')
+                 .only('code', 'host_position', 'mode', 'room_state', 'updated_at')
                  .annotate(seat_count=Count('seats'))
                  .filter(seat_count__gt=0, seat_count__lt=capacity)
                  .prefetch_related(Prefetch('seats', queryset=seats.select_related('user').order_by('position')))
                  .order_by('-updated_at', '-pk')[:30])
+    from Activity.room_lifecycle import expired
     rooms = []
     for table in available:
-        members = {seat.position: seat.user for seat in table.seats.all() if eligible(seat.user)}
+        members = {seat.position: seat.user for seat in table.seats.all() if eligible(seat.user)
+                   and not expired(table, seat.user_id, now)}
         if not members or len(members) >= capacity or any(same_player(viewer, u) for u in members.values()):
             continue
         host = members.get(table.host_position, next(iter(members.values())))

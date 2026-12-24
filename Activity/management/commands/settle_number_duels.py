@@ -21,7 +21,7 @@ class Command(BaseCommand):
                 with transaction.atomic():
                     # Use the same lock order as the HTTP game service.
                     SpaceActivity.objects.select_for_update().get(id=run_id)
-                    duel = NumberDuel.objects.select_related('run', 'host', 'guest').get(id=duel_id)
+                    duel = NumberDuel.objects.select_for_update().select_related('run').get(id=duel_id)
                     NumberDuelService.expire(duel)
             except Exception as error:
                 errors += 1

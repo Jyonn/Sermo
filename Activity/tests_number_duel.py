@@ -138,6 +138,20 @@ class NumberDuelTests(TestCase):
         self.act(guest or self.guest, action='guess', id=match, round=1, value='8910')
         return Game.lobby(Game.KEY, self.host)['match'] or Game.serialize(NumberDuel.objects.get(pk=match), self.host)
 
+    def test_disconnected_player_only_gets_one_hidden_automatic_guess(self):
+        match = self.start()
+        duel = NumberDuel.objects.get(pk=match)
+        duel.room_state[str(self.guest.pk)] = timezone.now().timestamp() - 41
+        duel.save(update_fields=['room_state'])
+        for _ in range(2):
+            view = Game.lobby(Game.KEY, self.host)['match']
+            self.assertTrue(view['opponent_trustee'])
+            self.assertTrue(view['opponent_offline'])
+            self.assertEqual(len(view['guesses']), 1)
+            self.assertIsNone(view['guesses'][0]['value'])
+        Game.lobby(Game.KEY, self.guest)
+        self.assertFalse(Game.lobby(Game.KEY, self.host)['match']['opponent_offline'])
+
     def test_validation_feedback_and_leading_zero(self):
         self.assertEqual(validate_digits('0123'), '0123')
         self.assertEqual(feedback('0123', '0324'), (2, 0))

@@ -113,6 +113,10 @@ class GameQuickVoiceTests(TestCase):
                 four_player.act(key, self.guest, {'action': 'join', 'code': room['code']})
                 sent = send_voice(key, self.host, {'code': room['code'], 'phrase': 'good_hand'})
                 self.assertEqual(four_player.lobby(key, self.guest, room['code'])['table']['quick_voice']['messages'], sent['messages'])
+                for member in (self.host, self.guest):
+                    current = four_player.lobby(key, member)['table']
+                    four_player.act(key, member, dict(action='leave', code=room['code'],
+                                                      version=current['version'], round=current['round']))
         game = NumberDuelService
         duel = game.act('number_duel', self.host, {'action': 'create', 'room_flow': 2})
         game.act('number_duel', self.guest, {'action': 'join', 'code': duel['code'], 'room_flow': 2})

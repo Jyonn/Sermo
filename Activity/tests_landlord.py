@@ -185,7 +185,7 @@ class LandlordActivityTests(TestCase):
         deck = LandlordTable.objects.get(code=code).deck_order
         mode = self.send_action(members[0], action='mode', code=code, version=ready['version'], value='no_shuffle')['table']
         self.assertEqual(mode['mode'], 'no_shuffle')
-        self.assertFalse(any(seat['ready'] for seat in mode['seats']))
+        self.assertTrue(all(seat['ready'] for seat in mode['seats']))
         for user in members:
             ready = self.send_action(user, action='ready', code=code, version=mode['version'], round=1, value=True)['table']
         self.send_action(members[2], 400, action='start', code=code, version=ready['version'], round=1)

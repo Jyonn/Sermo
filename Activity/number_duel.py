@@ -17,6 +17,7 @@ from smartdjango import Code, Error
 
 from Activity.models import ActivityCampaign, NumberDuel, NumberDuelGuess, NumberDuelReward, SpaceActivity
 from Activity.presentation import presentation
+from Activity import room_lifecycle
 from Activity.table_activity import open_campaign_rooms, eligible, public_user, same_player
 from User.models import GrowthEvent, User
 from User.growth import resolve_event_rule
@@ -184,7 +185,11 @@ class NumberDuelService:
     def expire(cls, duel):
         if duel.status == 'finished':
             return
-        if not duel.run.is_active():
+        now = timezone.now()
+        if duel.status in ('waiting', 'choosing', 'secrets') and any(
+                uid and room_lifecycle.expired(duel, uid, now) for uid in (duel.host_id, duel.guest_id)):
+            cls.finish(duel, reason='timeout')
+        elif not duel.run.is_active():
             cls.finish(duel, reason='ended')
         else:
             while duel.status != 'finished' and duel.deadline <= timezone.now():
@@ -192,6 +197,16 @@ class NumberDuelService:
                     cls.advance(duel, timed_out=True)
                 else:
                     cls.finish(duel, reason='timeout')
+            if duel.status == 'playing':
+                absent = [uid for uid in (duel.host_id, duel.guest_id) if room_lifecycle.expired(duel, uid, now)]
+                if len(absent) == 1 and not duel.guesses.filter(round=duel.round, user_id=absent[0]).exists():
+                    # Select independently of the hidden digits. Reveal feedback only at settlement.
+                    value = f'{secrets.randbelow(10000):04d}'
+                    secret = duel.guest_secret if absent[0] == duel.host_id else duel.host_secret
+                    exact, misplaced = feedback(cls.read_secret(secret), value)
+                    NumberDuelGuess.objects.create(duel=duel, user_id=absent[0], round=duel.round,
+                                                   value=value, exact=exact, misplaced=misplaced)
+                    cls.advance(duel)
 
     @classmethod
     def current(cls, run, user):
@@ -217,6 +232,9 @@ class NumberDuelService:
         other = duel.guest if mine_host else duel.host
         room_members = [person.pk for person in (user, other) if person and cls.eligible(person)]
         done = duel.status == 'finished'
+        now = timezone.now()
+        if not done:
+            room_lifecycle.heartbeat(duel, user.pk, now)
         guesses = []
         for row in duel.guesses.order_by('round', 'id'):
             mine = row.user_id == user.id
@@ -233,6 +251,8 @@ class NumberDuelService:
                     own_tier=duel.host_stake if mine_host else duel.guest_stake,
                     opponent_tier=duel.guest_stake if mine_host else duel.host_stake,
                     deadline=duel.deadline.timestamp(), host=mine_host,
+                    opponent_offline=bool(not done and other and room_lifecycle.offline(duel, other.pk, now)),
+                    opponent_trustee=bool(duel.status == 'playing' and other and room_lifecycle.expired(duel, other.pk, now)),
                     quick_voice=visible_voice(duel, room_members, user.pk, timezone.now()),
                     opponent=dict(user_id=other.id, name=other.name, other_space=other.space_id != user.space_id, **other.dictify('avatar_uri', 'avatar_cache_key')) if other else None,
                     own_secret=cls.read_secret(own_secret), opponent_locked=bool(other_secret),
@@ -275,7 +295,8 @@ class NumberDuelService:
                        .filter(status='waiting', guest__isnull=True, deadline__gt=now)
                        .select_related('host').order_by('-deadline')[:30])
             rooms = [dict(code=row.code, host=public_user(row.host, user), count=1)
-                     for row in waiting if cls.eligible(row.host) and not same_player(user, row.host)]
+                     for row in waiting if cls.eligible(row.host) and not same_player(user, row.host)
+                     and not room_lifecycle.expired(row, row.host_id, now)]
         return dict(rooms=rooms, active=run.is_active(now), ends_at=run.ends_at.timestamp() if run.ends_at else None,
                     daily=cls.daily(user, run), eligible=cls.eligible(user), tiers=cls.tiers(user),
                     max_rounds=cls.MAX_ROUNDS, round_seconds=cls.ROUND_SECONDS, server_time=timezone.now().timestamp(),
@@ -305,6 +326,8 @@ class NumberDuelService:
         action = data.get('action')
         if not cls.eligible(user):
             raise DuelErrors.ACCOUNT
+        if action in ('create', 'join'):
+            room_lifecycle.guard_entry(user, run, timezone.now(), DuelErrors.BUSY)
         current = cls.current(run, user)
         if action == 'create':
             if data.get('room_flow') != 2:
@@ -355,6 +378,8 @@ class NumberDuelService:
             raise DuelErrors.CLOSED
         if user.id not in (duel.host_id, duel.guest_id):
             raise DuelErrors.FORBIDDEN
+        if duel.status == 'playing':
+            room_lifecycle.heartbeat(duel, user.pk, timezone.now())
         cls.expire(duel)
         if duel.status == 'finished':
             return cls.serialize(duel, user)

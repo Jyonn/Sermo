@@ -64,6 +64,10 @@ class CrossSpaceGamesTests(TestCase):
                     send_voice(mode, self.observer, {'code':code, 'phrase':preset})
                 sent = send_voice(mode, self.guest, {'code':code, 'phrase':preset})
                 self.assertEqual(service.lobby(mode, self.host, code)['table']['quick_voice']['messages'], sent['messages'])
+                for member in (self.host, self.guest):
+                    current = service.lobby(mode, member)['table']
+                    service.act(mode, member, dict(action='leave', version=current['version'], code=code,
+                                                   round=current['round']))
 
     def test_number_duel_code_join_and_member_only_match(self):
         game = NumberDuelService
@@ -156,6 +160,101 @@ class CrossSpaceGamesTests(TestCase):
             with self.assertRaises(type(errors.IDENTITY)) as raised:
                 game.act(key, self.guest, {'action': 'join', 'code': code, 'room_flow': 2})
             self.assertIs(raised.exception, errors.IDENTITY)
+            if key != 'number_duel':
+                game.act(key, self.host, dict(action='leave', code=code, version=data['table']['version'],
+                                              round=data['table']['round']))
+
+    def test_phone_admission_across_campaigns_and_reentry(self):
+        for person, phone in ((self.host, '13800000000'), (self.guest, '+8613800000000')):
+            person.phone, person.phone_verified_at = phone, timezone.now()
+            person.save(update_fields=['phone', 'phone_verified_at'])
+        room = four_player.act('relay', self.host, dict(action='create'))['table']
+        self.assertEqual(four_player.act('relay', self.host, dict(action='create'))['table']['code'], room['code'])
+        for key, game, error in [('landlord', LandlordService, LandlordErrors.BUSY),
+                                 ('holdem', four_player, FourPlayerErrors.BUSY),
+                                 ('number_duel', NumberDuelService, DuelErrors.BUSY)]:
+            for member in (self.guest, self.host):
+                with self.assertRaises(type(error)) as raised:
+                    game.act(key, member, dict(action='create', room_flow=2))
+                self.assertIs(raised.exception, error)
+        four_player.act('relay', self.host, dict(action='leave', round=0, version=room['version'], code=room['code']))
+        NumberDuelService.act('number_duel', self.guest, dict(action='create', room_flow=2))
+        with self.assertRaises(type(LandlordErrors.BUSY)):
+            LandlordService.act('landlord', self.host, dict(action='create'))
+
+    def test_swap_consent_host_and_ready_follow_player(self):
+        game = 'shuangkou'
+        room = four_player.act(game, self.host, dict(action='create'))['table']
+        code = room['code']
+        four_player.act(game, self.guest, dict(action='join', code=code))
+
+        def send(user, action, value):
+            current = four_player.lobby(game, user)['table']
+            return four_player.act(game, user, dict(action=action, value=value, code=code,
+                                                     version=current['version'], round=0))['table']
+
+        send(self.host, 'ready', True)
+        self.assertEqual(send(self.host, 'seat', 3)['host'], 3)
+        self.assertEqual(send(self.host, 'seat', 1)['swap'], dict(source=3, target=1))
+        with self.assertRaises(type(FourPlayerErrors.INVALID)):
+            send(self.host, 'swap', True)
+        self.assertIsNone(send(self.guest, 'swap', False)['swap'])
+        send(self.host, 'seat', 1)
+        result = send(self.guest, 'swap', True)
+        self.assertEqual((result['host'], result['your_seat']), (1, 3))
+        self.assertTrue(next(s['ready'] for s in result['seats'] if s['position'] == 1))
+        with self.assertRaises(type(FourPlayerErrors.INVALID)):
+            send(self.guest, 'swap', True)
+
+    def test_swap_expires_and_old_request_cannot_transfer_a_new_seat(self):
+        from Activity.models import FourPlayerTable
+        key = 'relay'
+        code = four_player.act(key, self.host, dict(action='create'))['table']['code']
+        guest = four_player.act(key, self.guest, dict(action='join', code=code))['table']
+        offered = four_player.act(key, self.host, dict(action='seat', value=1, round=0,
+                                                        version=guest['version'], code=code))['table']
+        table = FourPlayerTable.objects.get(code=code)
+        table.room_state['swap']['until'] = timezone.now().timestamp() - 1
+        table.save(update_fields=['room_state'])
+        with self.assertRaises(type(FourPlayerErrors.INVALID)):
+            four_player.act(key, self.guest, dict(action='swap', value=True, round=0,
+                                                   version=offered['version'], code=code))
+        self.assertIsNone(four_player.lobby(key, self.guest)['table']['swap'])
+        table.room_state[str(self.host.pk)] = timezone.now().timestamp() - 45
+        table.save(update_fields=['room_state'])
+        LandlordService.act('landlord', self.host, dict(action='create'))
+        self.assertFalse(table.seats.filter(user=self.host).exists())
+        table.refresh_from_db()
+        self.assertEqual(table.host_position, 1)
+
+    def test_room_timeout_and_presence(self):
+        from User.presence import public_presence
+        from django.core.management import call_command
+        game = 'landlord'
+        room = LandlordService.act(game, self.host, dict(action='create'))['table']
+        code = room['code']
+        LandlordService.act(game, self.guest, dict(action='join', code=code))
+        row = LandlordTable.objects.get(code=code)
+
+        def absent(seconds):
+            row.room_state[str(self.host.pk)] = timezone.now().timestamp() - seconds
+            row.save(update_fields=['room_state'])
+
+        absent(11)
+        self.assertTrue(LandlordService.lobby(game, self.guest)['table']['seats'][0]['offline'])
+        absent(41)
+        call_command('tick_game_rooms')
+        self.assertIsNone(LandlordService.lobby(game, self.host)['table'])
+        self.assertEqual(LandlordService.lobby(game, self.guest)['table']['host'], 1)
+        for user in (self.host, self.observer):
+            LandlordService.act(game, user, dict(action='join', code=code))
+        self.host.interface_preferences = dict(presence_mode='busy')
+        self.assertEqual(public_presence(self.host)['presence_status'], 'gaming')
+        row.refresh_from_db()
+        absent(41)
+        call_command('tick_game_rooms')
+        self.assertTrue(row.seats.get(user=self.host).trustee)
+        self.assertEqual(row.seats.count(), 3)
 
     def test_only_open_seats_in_the_matching_game_are_listed(self):
         from Activity.models import FourPlayerTable

@@ -10,6 +10,7 @@ from smartdjango import Code, Error
 from Activity.card_game import DECK_SIZE, FORCED_PASS_TIME, advance_trick, automatic_play, card_rank, distribute, next_position
 from Activity.game_leaderboard import annual_rankings
 from Activity.landlord_rules import beats, classify, hint
+from Activity import room_lifecycle as rooms_policy
 from Activity.models import LandlordRoundResult, LandlordSeat, LandlordTable
 from Activity.quick_voice import visible_voice
 from Activity.table_activity import ROOM_WAIT, activity_payload, activity_run, eligible, forfeit_scores, new_room, joinable_tables, public_user, room_code, same_player, waiting_tables
@@ -71,8 +72,10 @@ class LandlordService:
             mode=table.mode,
             turn=table.turn, landlord=table.landlord, winner=table.winner, hand=own.hand,
             forfeited_position=table.forfeited_position, last_cards=table.last_cards,
+            swap=rooms_policy.swap_info(table, seats, now),
             ready_count=len(seats), seats=[
                 dict(position=position, member=cls._public_user(seat.user, user), remaining=len(seat.hand), won=seat.won,
+                     offline=rooms_policy.offline(table, seat.user_id, now),
                      doubled=seat.doubled, trustee=seat.trustee, score=seat.score, ready=seat.ready)
                 for position, seat in seats.items()
             ],
@@ -303,7 +306,9 @@ class LandlordService:
         if table:
             seats = cls._seats(table)
             cls._advance(table, seats, now)
-            current = cls._table_payload(table, seats, user, now)
+            rooms_policy.sync_seats(table, seats, now, user.pk)
+            if any(s.user_id == user.pk for s in seats.values()):
+                current = cls._table_payload(table, seats, user, now)
         rooms = []
         if not current or current['status'] == 'abandoned':
             rooms = waiting_tables(LandlordTable, LandlordSeat.objects.defer('hand'), run, user, now, 3)
@@ -321,11 +326,13 @@ class LandlordService:
         now = timezone.now()
         if action in ('create', 'join'):
             code = cls._code(data.get('code')) if action == 'join' else None
+            rooms_policy.guard_entry(user, run, now, LandlordErrors.BUSY)
             current = cls._active(run, user)
             if current:
                 seats = cls._seats(current)
                 cls._advance(current, seats, now)
-                if current.status in cls.LIVE:
+                rooms_policy.sync_seats(current, seats, now, user.pk)
+                if current.status in cls.LIVE and any(s.user_id == user.pk for s in seats.values()):
                     if code and code != current.code:
                         raise LandlordErrors.BUSY
                     return dict(table=cls._table_payload(current, seats, user, now))
@@ -334,6 +341,7 @@ class LandlordService:
             if table is None:
                 raise LandlordErrors.TABLE
             seats = cls._seats(table)
+            rooms_policy.sync_seats(table, seats, now)
             for position in [index for index, seat in seats.items() if not cls.eligible(seat.user)]:
                 seats.pop(position).delete()
             if (code and not seats) or len(seats) >= 3:
@@ -342,6 +350,7 @@ class LandlordService:
                 raise LandlordErrors.IDENTITY
             position = min(set(range(3)) - set(seats))
             seats[position] = LandlordSeat.objects.create(table=table, user=user, position=position)
+            rooms_policy.heartbeat(table, user.pk, now)
             if table.host_position not in seats:
                 table.host_position = min(seats)
             if len(seats) == 3 and table.status == cls.STATUS.WAITING:
@@ -349,7 +358,7 @@ class LandlordService:
             else:
                 cls._touch(table)
             return dict(table=cls._table_payload(table, seats, user, now))
-        if action not in ('bid', 'double', 'trustee', 'play', 'pass', 'leave', 'ready', 'start', 'mode'):
+        if action not in ('bid', 'double', 'trustee', 'play', 'pass', 'leave', 'ready', 'start', 'mode', 'seat', 'swap'):
             raise LandlordErrors.INVALID
         table = LandlordTable.objects.select_for_update().filter(run__campaign_id=run.campaign_id, seats__user=user, code=cls._code(data.get('code'))).first()
         if table is None:
@@ -357,19 +366,23 @@ class LandlordService:
         seats = cls._seats(table)
         own = next(seat for seat in seats.values() if seat.user_id == user.pk)
         cls._advance(table, seats, now)
+        rooms_policy.sync_seats(table, seats, now, user.pk)
+        if own.pk is None:
+            return dict(table=None, changed=True)
         if (type(data.get('version')) is not int or table.status not in cls.LIVE
                 or (action == 'leave' and data.get('round', table.round_number) != table.round_number)
                 or (action not in ('double', 'trustee', 'ready', 'leave') and table.version != data['version'])):
             return dict(table=cls._table_payload(table, seats, user, now), changed=True)
+        if action in ('seat', 'swap'):
+            rooms_policy.change_seat(table, seats, own, data, 3, now, LandlordErrors.INVALID)
+            cls._touch(table)
+            return dict(table=cls._table_payload(table, seats, user, now))
         if action == 'mode':
             value = data.get('value')
             if (value not in cls.MODES or own.position != table.host_position or table.status not in cls.BETWEEN_ROUNDS):
                 raise LandlordErrors.INVALID
             if table.mode != value:
                 table.mode = value
-                table.seats.filter(ready=True).update(ready=False)
-                for seat in seats.values():
-                    seat.ready = False
                 cls._touch(table)
             return dict(table=cls._table_payload(table, seats, user, now))
         if action in ('ready', 'start'):
@@ -416,7 +429,7 @@ class LandlordService:
         if action == 'leave':
             if table.status in cls.IN_ROUND:
                 cls._forfeit(table, seats, own.position, now)
-            own.delete()
+            rooms_policy.depart(table, own)
             seats.pop(own.position)
             if not seats:
                 cls._abandon(table, now)

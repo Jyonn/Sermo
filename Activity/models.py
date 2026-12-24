@@ -39,6 +39,7 @@ class ActivityCampaign(models.Model):
         ]
 
 class NumberDuel(models.Model):
+    room_state = models.JSONField(null=True, blank=True)
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     run = models.ForeignKey('SpaceActivity', on_delete=models.CASCADE, related_name='number_duels')
     host = models.ForeignKey('User.User', on_delete=models.CASCADE, related_name='hosted_number_duels')
@@ -89,6 +90,7 @@ class NumberDuelReward(models.Model):
 
 
 class LandlordTable(models.Model):
+    room_state = models.JSONField(null=True, blank=True)
     class Status(models.TextChoices):
         WAITING = 'waiting', 'Waiting'
         BIDDING = 'bidding', 'Bidding'
@@ -162,6 +164,7 @@ class LandlordRoundResult(models.Model):
 
 
 class FourPlayerTable(models.Model):
+    room_state = models.JSONField(null=True, blank=True)
     run = models.ForeignKey('SpaceActivity', on_delete=models.CASCADE, related_name='four_player_tables')
     code = models.CharField(max_length=8, unique=True)
     quick_voice_events = models.JSONField(null=True, blank=True)

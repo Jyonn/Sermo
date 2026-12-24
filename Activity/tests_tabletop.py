@@ -357,7 +357,7 @@ class TabletopRoomTests(TestCase):
         self.assertEqual(FourPlayerResult.objects.filter(table=table, mode='firefight').count(), 4)
         state = self.act(self.players[0], 'shuangkou', 'ready', state, value=True)['table']
         state = self.act(self.players[0], 'shuangkou', 'mode', state, value='classic')['table']
-        self.assertFalse(state['seats'][0]['ready'])
+        self.assertTrue(state['seats'][0]['ready'])
 
     def test_firefight_short_clock_only_without_a_legal_response(self):
         from datetime import timedelta
@@ -520,3 +520,5 @@ class TabletopRoomTests(TestCase):
                 self.assertEqual(table.board['outcome'], 'forfeit')
                 self.assertEqual(dict(table.results.values_list('user_id','score')),
                                  {self.players[position].pk: score for position, score in scores.items()})
+                for player in self.players[1:]:
+                    self.act(player, game, 'leave', state)
