@@ -40,7 +40,7 @@ def valid_setting(key, value):
         return isinstance(value, str) and value in CHOICES[key]
     if key in ('christmas_background_override', 'share_home_weather', 'show_game_status', 'show_music_status'):
         return isinstance(value, bool)
-    if key == 'offline_display_seen':
+    if key in ('offline_display_seen', 'annual_letter_2026_seen'):
         return value is True
     if key == 'liquid_glass_birthday_token':
         return value is None or (

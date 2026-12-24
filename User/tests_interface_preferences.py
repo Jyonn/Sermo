@@ -37,6 +37,13 @@ class InterfacePreferencesTests(TestCase):
         self.assertIsNone(self.member.interface_preferences)
         self.assertNotEqual(self.client.get(self.url).json().get('code'), 0)
 
+    def test_letter_envelope_is_dismissed_once_per_account_across_devices(self):
+        key = 'annual_letter_2026_seen'
+        self.assertEqual(self.save({key: True}).status_code, 200)
+        self.assertTrue(self.client.get(self.url, **self.headers_for(self.member)).json()['body']['values'][key])
+        self.assertNotIn(key, self.client.get(self.url, **self.headers_for(self.other_member)).json()['body']['values'])
+        self.assertEqual(self.save({key: False}).status_code, 400)
+
     def test_account_settings_persist_and_are_private(self):
         values = {'appearance': 'dark', 'mobile_voice_input': 'tap', 'square_entry': 'explore',
                   'square_layout_mode': 'per-channel', 'square_layout_explore': 'masonry',
