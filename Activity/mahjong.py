@@ -1,12 +1,13 @@
-"""Four-player 136-tile mahjong. The wall and unclaimed choices stay on the server."""
+"""Classic and Red Dragon Mahjong. The wall and unclaimed choices stay on the server."""
 from collections import Counter
 from functools import lru_cache
 from secrets import SystemRandom
 
+from Activity import hongzhong
 from Activity.card_game import next_position
 
 
-MODES = ('standard',)
+MODES = ('standard', 'hongzhong')
 ORPHANS = {0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33}
 PRIORITY = {'hu': 3, 'pong': 2, 'kong': 2, 'chi': 1}
 
@@ -33,12 +34,14 @@ def _sets(counts):
     return False
 
 
-def winning(hand, exposed=0):
+def winning(hand, exposed=0, mode='standard'):
     if len(hand) != 14 - 3 * exposed:
         return False
     counts = Counter(map(face, hand))
     if any(count > 4 for count in counts.values()):
         return False
+    if mode == 'hongzhong':
+        return hongzhong.winning(counts)
     if exposed == 0 and (sum(count // 2 for count in counts.values()) == 7 or set(counts) == ORPHANS):
         return True
     ordered = tuple(counts[index] for index in range(34))
@@ -51,11 +54,12 @@ def winning(hand, exposed=0):
     return False
 
 
-def start(_mode, dealer):
-    wall = list(range(136))
+def start(mode, dealer):
+    faces = hongzhong.FACES if mode == 'hongzhong' else range(34)
+    wall = [rank * 4 + copy for rank in faces for copy in range(4)]
     SystemRandom().shuffle(wall)
     hands = [sorted(wall[index:index + 13]) for index in range(0, 52, 13)]
-    board = dict(hands=hands, dealer=dealer, turn=dealer, rivers=[[] for _ in range(4)], melds=[[] for _ in range(4)],
+    board = dict(mode=mode, hands=hands, dealer=dealer, turn=dealer, rivers=[[] for _ in range(4)], melds=[[] for _ in range(4)],
                  wall=wall[52:], pending=None, decision=0, drawn=None, winners=[], scores=None, outcome=None)
     _draw(board, dealer)
     return board
@@ -70,6 +74,8 @@ def _settle(board, winner=None, source=None, outcome='draw', tile=None):
         scores[winner] = 3
     board.update(turn=None, winners=[] if winner is None else [winner], scores=scores, outcome=outcome,
                  win=dict(position=winner, source=source, tile=tile) if winner is not None else None)
+    if winner is not None and board.get('mode') == 'hongzhong':
+        hongzhong.settle(board, winner, source)
 
 
 def _draw(board, position, replacement=False):
@@ -87,7 +93,11 @@ def _claims(board, position, source, tile, kong=False):
     hand = board['hands'][position]
     melds = board['melds'][position]
     options = []
-    if winning([*hand, tile], len(melds)):
+    mode = board.get('mode', 'standard')
+    red = mode == 'hongzhong'
+    if red and face(tile) == hongzhong.RED:
+        return []
+    if (not red or kong) and winning([*hand, tile], len(melds), mode):
         options.append(dict(kind='hu'))
     if kong:
         return options
@@ -97,7 +107,7 @@ def _claims(board, position, source, tile, kong=False):
         options.append(dict(kind='kong', faces=[rank] * 3))
     if counts[rank] >= 2:
         options.append(dict(kind='pong', faces=[rank] * 2))
-    if position == next_position(source, 4) and rank < 27:
+    if not red and position == next_position(source, 4) and rank < 27:
         suit = rank // 9 * 9
         for first in range(max(suit, rank - 2), min(rank, suit + 6) + 1):
             others = [value for value in range(first, first + 3) if value != rank]
@@ -123,9 +133,12 @@ def own_choices(board, position):
         return []
     hand = board['hands'][position]
     melds = board['melds'][position]
-    options = [dict(kind='hu')] if board['drawn'] is not None and winning(hand, len(melds)) else []
+    mode = board.get('mode', 'standard')
+    options = [dict(kind='hu')] if board['drawn'] is not None and winning(hand, len(melds), mode) else []
     if board['wall']:
         counts = Counter(map(face, hand))
+        if mode == 'hongzhong':
+            counts.pop(hongzhong.RED, None)
         options.extend(dict(kind='concealed_kong', face=rank) for rank, count in counts.items() if count == 4)
         options.extend(dict(kind='added_kong', face=face(meld['tiles'][0])) for meld in melds
                        if meld['kind'] == 'pong' and counts[face(meld['tiles'][0])])
@@ -228,4 +241,7 @@ def automatic(board):
         own_action(board, position, 0)
     else:
         hand = board['hands'][position]
-        discard(board, position, board['drawn'] if board['drawn'] is not None else hand[-1])
+        tile = board['drawn'] if board['drawn'] is not None else hand[-1]
+        if board.get('mode') == 'hongzhong' and face(tile) == hongzhong.RED:
+            tile = next((value for value in reversed(hand) if face(value) != hongzhong.RED), tile)
+        discard(board, position, tile)

@@ -6,7 +6,7 @@ from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 from smartdjango import Code, Error
 
-from Activity import holdem, mahjong, relay, shuangkou, room_lifecycle as rooms_policy
+from Activity import holdem, hongzhong, mahjong, relay, shuangkou, room_lifecycle as rooms_policy
 from Activity.card_game import FORCED_PASS_TIME
 from Activity.models import FourPlayerResult, FourPlayerSeat, FourPlayerTable
 from Activity.table_activity import (BETWEEN_ROUNDS, FOUR_PLAYER_MODES, ROOM_WAIT, activity_run, eligible,
@@ -108,6 +108,10 @@ def _public_board(key, table, own):
                       or (position == own.position and same_player)
                       or meld['kind'] != 'concealed_kong' else [None] * 4)) for meld in melds]
                      for position, melds in enumerate(board['melds'])]
+    if playing and same_player and not pending and board.get('mode') == 'hongzhong':
+        visible = [tile for row in board['rivers'] for tile in row]
+        visible.extend(tile for row in visible_melds for group in row for tile in group['tiles'])
+        common['waits'] = hongzhong.waits(hand, visible)
     return dict(**common, drawn=board['drawn'] if board['turn'] == own.position else None, dealer=board['dealer'],
                 wall_count=len(board['wall']), rivers=board['rivers'], melds=visible_melds,
                 last_discard=board.get('last_discard'),

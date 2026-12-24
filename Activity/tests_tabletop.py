@@ -3,7 +3,7 @@ import json
 from django.test import RequestFactory, SimpleTestCase, TestCase
 from django.utils import timezone
 
-from Activity import holdem, mahjong, relay, shuangkou
+from Activity import holdem, hongzhong, mahjong, relay, shuangkou
 from Activity.models import ActivityCampaign, FourPlayerResult, FourPlayerTable, SpaceActivity
 from Chat.models import Chat, ChatMember, ChatMemberRoleChoice, ChatMemberStatusChoice, ChatTypeChoice
 from Message.models import Message, MessageTypeChoice
@@ -13,6 +13,60 @@ from utils import auth
 
 
 class TabletopRulesTests(SimpleTestCase):
+    def test_red_dragon_shapes_and_waits(self):
+        board = mahjong.start('hongzhong', 0)
+        self.assertEqual(sorted(board['wall'] + sum(board['hands'], [])), [*range(108), *range(124, 128)])
+        for hand in (
+            [0, 4, 8, 36, 40, 44, 72, 73, 74, 28, 32, 124, 60, 61],  # joker before 8-9
+            [0, 4, 8, 36, 40, 44, 72, 73, 74, 24, 28, 32, 60, 124],  # pair
+            [0, 1, 4, 5, 36, 37, 48, 49, 72, 73, 88, 92, 124, 125],  # seven pairs
+            [0, 12, 20, 28, 36, 48, 56, 68, 76, 100, 124, 125, 126, 127],
+        ):
+            self.assertTrue(mahjong.winning(hand, 0, 'hongzhong'))
+            self.assertFalse(mahjong.winning(hand))
+        self.assertFalse(mahjong.winning([32, 36, 124, 48, 49], 3, 'hongzhong'))
+        self.assertTrue(mahjong.winning([28, 32, 124, 48, 49], 3, 'hongzhong'))
+        self.assertFalse(mahjong.winning([0, 1, 4, 5, 12, 13, 20, 21, 36, 37, 48], 1, 'hongzhong'))
+        hand = [0, 4, 8, 36, 40, 44, 72, 73, 74, 60, 61, 84, 88]
+        self.assertEqual(hongzhong.waits(hand, []), {'-1': [20, 23, 31]})
+        self.assertEqual(hongzhong.waits(hand + [89], [124, 125, 126, 127, None])['22'], [20, 23])
+
+    def test_red_dragon_calls_and_robbed_upgrade(self):
+        board = mahjong.start('hongzhong', 0)
+        board['hands'][1] = [0, 4, 8, 36, 40, 44, 72, 73, 74, 60, 61, 84, 88]
+        self.assertEqual(mahjong._claims(board, 1, 0, 80), [])  # neither chi nor discard win
+        self.assertEqual(mahjong._claims(board, 1, 0, 80, kong=True), [{'kind': 'hu'}])
+        board['hands'][2] = [124, 125, 126]
+        self.assertEqual(mahjong._claims(board, 2, 0, 127), [])
+        board['hands'][2] = [12, 13, 14]
+        self.assertEqual([c['kind'] for c in mahjong._claims(board, 2, 0, 15)], ['kong', 'pong'])
+        board['hands'][0] = [80]
+        board['hands'][3] = []
+        board['melds'][0] = [dict(kind='pong', tiles=[81, 82, 83])]
+        board['wall'] = [0, 16, 32, 124, 4]
+        mahjong.own_action(board, 0, 0)
+        mahjong.vote(board, 1, 0, board['decision'])
+        self.assertEqual(board['outcome'], 'rob_kong')
+        self.assertEqual(board['win']['hits'], [124, 32, 16])
+        self.assertEqual(board['win']['kongs'], [0] * 4)
+        self.assertEqual(board['scores'], [-24, 24, 0, 0])
+
+    def test_red_dragon_kongs_birds_and_draw(self):
+        board = mahjong.start('hongzhong', 0)
+        board['wall'] = [36, 40]
+        board['hands'][0] = [0, 12, 20, 28, 36, 48, 56, 68, 76, 100, 124, 125, 126, 127]
+        board['drawn'] = 127
+        self.assertEqual(mahjong.own_choices(board, 0), [{'kind': 'hu'}])
+        board['melds'][1] = [dict(kind='concealed_kong')]
+        board['melds'][2] = [dict(kind='kong', source=1)]
+        board['melds'][3] = [dict(kind='added_kong')]
+        mahjong.own_action(board, 0, 0)
+        self.assertEqual(board['win']['birds'], [40, 36])
+        self.assertEqual(board['win']['kongs'], [-3, 2, 0, 1])
+        self.assertEqual(board['scores'], [3, 0, -2, -1])
+        mahjong._settle(board)
+        self.assertEqual(board['scores'], [0] * 4)
+
     def test_holdem_rankings_kickers_and_low_ace(self):
         cards = [
             [0, 5, 10, 19, 27], [0, 1, 10, 19, 27], [0, 1, 8, 9, 27],
@@ -499,6 +553,39 @@ class TabletopRoomTests(TestCase):
         results = FourPlayerResult.objects.filter(table=table)
         self.assertEqual(sorted(results.values_list('score', flat=True)), [-200, -200, -200, 600])
         self.assertEqual(results.get(won=True).user_id, self.players[0].pk)
+
+    def test_mahjong_mode_persists_readiness_and_locks_during_play(self):
+        game = 'mahjong'
+        self.claim(game)
+        host = self.players[0]
+        state = self.act(host, game, 'create')['table']
+        self.assertEqual(state['mode'], 'standard')
+        for user in self.players[1:]:
+            state = self.act(user, game, 'join', code=state['code'])['table']
+        for user in self.players:
+            state = self.act(user, game, 'ready', state, value=True)['table']
+        self.act(self.players[1], game, 'mode', state, expected=400, value='hongzhong')
+        self.act(host, game, 'mode', state, expected=400, value='firefight')
+        state = self.act(host, game, 'mode', state, value='hongzhong')['table']
+        self.assertTrue(state['can_start'])
+        self.assertTrue(all(seat['ready'] for seat in state['seats']))
+        state = self.act(host, game, 'start', state)['table']
+        self.assertEqual(state['mode'], 'hongzhong')
+        self.assertEqual(state['board']['wall_count'], 59)
+        self.assertNotIn('wall', state['board'])
+        self.assertEqual(state['board']['waits'], hongzhong.waits(state['board']['hand'], []))
+        self.act(host, game, 'mode', state, expected=400, value='standard')
+        table = FourPlayerTable.objects.get(code=state['code'])
+        table.board['hands'][0] = [0, 4, 8, 36, 40, 44, 72, 73, 74, 28, 32, 124, 60, 61]
+        table.board.update(drawn=124, wall=[16, 8, 4, 32])
+        table.save()
+        state = self.act(host, game, 'mahjong_action', state, index=0)['table']
+        self.assertEqual(state['board']['win']['unit'], 3)
+        self.assertEqual([s['score'] for s in state['seats']], [9, -3, -3, -3])
+        self.assertEqual(FourPlayerResult.objects.filter(table=table, mode='hongzhong').count(), 4)
+        state = self.act(host, game, 'mode', state, value='standard')['table']
+        self.assertEqual(state['mode'], 'standard')
+        self.assertEqual(state['board']['win']['unit'], 3)
 
     def test_mahjong_keeps_the_wall_private_and_invites_keep_the_room(self):
         state = self.invited_room('mahjong')
