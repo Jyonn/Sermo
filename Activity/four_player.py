@@ -126,6 +126,7 @@ def _snapshot(key, table, seats, user, now):
     own = next(seat for seat in seats.values() if seat.user_id == user.pk)
     board = table.board
     return dict(code=table.code, status=table.status, mode=table.mode, version=table.version, round=table.round_number,
+                supported_modes=list(ENGINES[key].MODES),
                 host=table.host_position, your_seat=own.position, server_now=now.timestamp(),
                 quick_voice=visible_voice(table, [seat.user_id for seat in seats.values() if eligible(seat.user)], user.pk, now),
                 deadline=table.deadline.timestamp() if table.deadline else None,

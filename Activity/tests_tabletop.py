@@ -560,6 +560,7 @@ class TabletopRoomTests(TestCase):
         host = self.players[0]
         state = self.act(host, game, 'create')['table']
         self.assertEqual(state['mode'], 'standard')
+        self.assertEqual(state['supported_modes'], ['standard', 'hongzhong'])
         for user in self.players[1:]:
             state = self.act(user, game, 'join', code=state['code'])['table']
         for user in self.players:
