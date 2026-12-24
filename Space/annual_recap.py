@@ -1,4 +1,7 @@
 """Year-end activity statistics. Personal results never include message bodies."""
+import hashlib
+import json
+from collections import Counter
 from datetime import datetime, time, timedelta, timezone as datetime_timezone
 from zoneinfo import ZoneInfo
 
@@ -81,7 +84,7 @@ def chat_activity(messages, daily_totals, wall_clock):
     return activity
 
 
-def favorite_public_sticker(messages, request):
+def public_sticker_ids():
     public_ids = {
         asset_id
         for snapshot in StickerSeries.objects.exclude(published_snapshot=None).values_list('published_snapshot', flat=True).iterator()
@@ -90,19 +93,37 @@ def favorite_public_sticker(messages, request):
     public_ids.update(ManagedResource.objects.filter(
         collection__published=True, collection__category='emoji', enabled=True, sticker_asset__isnull=False,
     ).values_list('sticker_asset_id', flat=True))
-    if not public_ids:
-        return None
-    counts = {}
+    return public_ids
+
+
+def sticker_ranking(messages, *, allowed=None, limit=1):
+    if allowed is not None and not allowed:
+        return []
+    counts = Counter()
     rows = messages.filter(type=MessageTypeChoice.STICKER).order_by().values('content').annotate(count=Count('id'))
     for row in rows.iterator():
-        asset_id = Message._parse_payload(row['content']).get('asset_id')
-        if isinstance(asset_id, int) and asset_id in public_ids:
-            counts[asset_id] = counts.get(asset_id, 0) + row['count']
-    if not counts:
-        return None
-    asset_id = min(counts, key=lambda key: (-counts[key], key))
-    asset = StickerAsset.objects.filter(pk=asset_id).first()
-    return {'uri': asset.resource_uri(request), 'count': counts[asset_id]} if asset else None
+        try:
+            payload = json.loads(row['content'])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        asset_id = payload.get('asset_id', payload.get('sticker_id'))
+        if type(asset_id) is int and 0 < asset_id < 2**63 and (allowed is None or asset_id in allowed):
+            counts[asset_id] += row['count']
+    ranked = sorted(counts, key=lambda key: (-counts[key], key))
+    result = []
+    for offset in range(0, len(ranked), 100):
+        batch = ranked[offset:offset + 100]
+        existing = set(StickerAsset.objects.filter(pk__in=batch).values_list('pk', flat=True))
+        result.extend((key, counts[key]) for key in batch if key in existing)
+        if len(result) >= limit:
+            break
+    return result[:limit]
+
+
+def sticker_items(ranking, request):
+    return [{'uri': StickerAsset(pk=pk).resource_uri(request), 'count': count} for pk, count in ranking]
 
 
 def personal_pages(user, end, report):
@@ -257,7 +278,23 @@ def summarize(user, *, now=None, request=None, personal_only=False):
         'latest_local_time': latest.astimezone(SHANGHAI).isoformat() if latest else None,
     }
     report['pages'] = personal_pages(user, end, report)
+    favorites = sticker_ranking(own_messages, limit=3) if report['chat_activity']['formats']['sticker'] else []
+    report['top_stickers'] = sticker_items(favorites, request)
     if not personal_only:
+        public_ids = public_sticker_ids()
+        catalog = hashlib.sha256(str(sorted(public_ids)).encode()).hexdigest()[:16]
+
+        def winner(rows, scope):
+            if not public_ids:
+                return None
+
+            def compute():
+                return sticker_ranking(rows, allowed=public_ids)
+            # Changing publication status invalidates both winners immediately.
+            key = f'letter:sticker:{end.isoformat()}:{scope}:{catalog}'
+            ranking = cache.get_or_set(key, compute, 3600) if end == CUTOFF else compute()
+            return sticker_items(ranking, request)[0] if ranking else None
+
         def collective(rows, space_id=None):
             def compute():
                 return community_report(rows, end, wall_clock, space_id=space_id)
@@ -269,6 +306,7 @@ def summarize(user, *, now=None, request=None, personal_only=False):
         totals, space_pages = collective(space_messages, user.space_id)
         site_totals, site_pages = collective(messages)
         report.update(space_message_count=totals['messages'], space_totals=totals,
-                      favorite_public_sticker=favorite_public_sticker(space_messages, request),
+                      favorite_public_sticker=winner(space_messages, user.space_id),
+                      site_favorite_public_sticker=winner(messages, 'site'),
                       site_totals=site_totals, space_pages=space_pages, site_pages=site_pages)
     return report

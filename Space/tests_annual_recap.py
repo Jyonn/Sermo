@@ -180,6 +180,59 @@ class AnnualRecapTests(TestCase):
             Message.objects.filter(pk=message.pk).update(created_at=CUTOFF - timedelta(hours=1))
         result = summarize(self.user, now=CUTOFF)
         self.assertEqual(result['favorite_public_sticker'], {'uri': public.resource_uri(), 'count': 1})
+        self.assertEqual(result['site_favorite_public_sticker'], result['favorite_public_sticker'])
+        self.assertEqual(result['top_stickers'], [{'uri': private.resource_uri(), 'count': 2},
+                                                  {'uri': public.resource_uri(), 'count': 1}])
+        StickerSeries.objects.update(published_snapshot=None)
+        self.assertIsNone(summarize(self.user, now=CUTOFF)['site_favorite_public_sticker'])
+
+    def test_sticker_ranks_keep_scopes_separate_and_skip_invalid_or_missing_assets(self):
+        elsewhere = Space.objects.create(name='Other', slug='remote', email='elsewhere@example.test')
+        other = User.create(elsewhere, 'Other')
+        chat = Chat.objects.create(space=elsewhere, chat_type=ChatTypeChoice.GROUP, created_by=other)
+        a, b, c, d = [StickerAsset.objects.create(content_hash=ch*64, storage_key=ch+'.png') for ch in 'abcd']
+        StickerSeries.objects.create(user=self.user, name='Public', published_snapshot={'asset_ids': [a.pk, b.pk]})
+        for asset, count, sender, room in [(a, 2, self.user, self.chat), (b, 1, self.user, self.chat),
+                                            (c, 4, self.user, self.chat), (d, 2, self.user, self.chat),
+                                            (b, 7, other, chat)]:
+            for i in range(count):
+                msg = Message.objects.create(user=sender, chat=room, type=MessageTypeChoice.STICKER,
+                                             content=json.dumps({'asset_id': asset.pk, 'variant': i}))
+                Message.objects.filter(pk=msg.pk).update(created_at=START)
+        for content in ['bad', 'null', '{"asset_id":true}'] + ['{"asset_id":999999}'] * 6:
+            msg = Message.objects.create(user=self.user, chat=self.chat, type=MessageTypeChoice.STICKER, content=content)
+            Message.objects.filter(pk=msg.pk).update(created_at=START)
+        report = summarize(self.user, now=CUTOFF)
+        self.assertEqual(report['top_stickers'], [{'uri': asset.resource_uri(), 'count': n}
+                                                 for asset, n in [(c, 4), (a, 2), (d, 2)]])
+        self.assertEqual(report['favorite_public_sticker'], {'uri': a.resource_uri(), 'count': 2})
+        self.assertEqual(report['site_favorite_public_sticker'], {'uri': b.resource_uri(), 'count': 8})
+        other_report = summarize(other, now=CUTOFF)
+        self.assertEqual(other_report['favorite_public_sticker'], {'uri': b.resource_uri(), 'count': 7})
+        self.assertNotIn(c.resource_uri(), str(other_report))
+
+    def test_stickers_only_in_explicit_share_and_only_for_selected_friend(self):
+        SpaceFeatureGrant.set_granted(self.space, SpaceFeatureKeyChoice.ANNUAL_RECAP, True, 'root@example.test')
+        self.assertEqual(self.enable().status_code, 200)
+        friend = User.create(self.space, 'Friend')
+        stranger = User.create(self.space, 'Stranger')
+        Friendship.objects.create(space=self.space, user_low=self.user, user_high=friend,
+                                  status=FriendshipStatusChoice.ACCEPTED, responded_at=START)
+        asset = StickerAsset.objects.create(content_hash='f'*64, storage_key='private.png')
+        msg = Message.objects.create(user=self.user, chat=self.chat, type=MessageTypeChoice.STICKER,
+                                     content=json.dumps({'asset_id': asset.pk}))
+        Message.objects.filter(pk=msg.pk).update(created_at=START)
+        def auth(user):
+            return dict(HTTP_AUTHORIZATION='Bearer ' + get_login_token(user)['auth'])
+        for page in ('album', 'favorites'):
+            result = self.client.post(f'/spaces/annual-recap/share/{friend.pk}/{page}', **auth(self.user))
+            url = '/spaces/annual-recap/page/' + result.json()['body']['key']
+            self.assertEqual(self.client.get(url, **auth(stranger)).status_code, 403)
+            card = self.client.get(url, **auth(friend)).json()['body']['page']
+            if page == 'album':
+                self.assertNotIn('stickers', card)
+            else:
+                self.assertEqual(card['stickers'], [{'uri': 'http://testserver' + asset.resource_uri(), 'count': 1}])
 
     def test_rollup_uses_shanghai_days_and_keeps_night_owl_tie_breaking(self):
         Message.objects.filter(chat__space=self.space).update(created_at=START - timedelta(seconds=1))

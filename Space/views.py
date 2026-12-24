@@ -362,6 +362,9 @@ class AnnualLetterShareView(View):
         self.check_access(request.user, peer)
         report = summarize(request.user, personal_only=True)
         selected = next((item for item in report['pages'] if item['id'] == page), None)
+        if page == 'favorites' and report['top_stickers']:
+            # Only a deliberate share of this page includes personal sticker images.
+            selected = {'id': page, 'fields': {}, 'stickers': report['top_stickers']}
         if selected is None:
             raise SpaceErrors.LETTER_UNAVAILABLE
         snapshot = {'year': report['year'], 'through': report['through'], 'page': selected}
@@ -376,7 +379,12 @@ class AnnualLetterShareView(View):
         if not row:
             raise SpaceErrors.LETTER_UNAVAILABLE
         self.check_access(request.user, row.recipient_id if row.author_id == request.user.pk else row.author_id)
-        return letter_response({**row.snapshot, 'name': row.author.name})
+        page = row.snapshot['page']
+        if page['id'] == 'favorites':
+            page = {**page, 'stickers': [
+                {**item, 'uri': request.build_absolute_uri(item['uri'])} for item in page['stickers']
+            ]}
+        return letter_response({**row.snapshot, 'page': page, 'name': row.author.name})
 
 
 class AnnualRecapView(View):
