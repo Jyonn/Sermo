@@ -231,10 +231,20 @@ class LinkPreview(models.Model):
         return cls.normalize_public_url(raw_url)
 
     @classmethod
+    def letter_preview(cls, url):
+        # Friend-only data belongs exclusively to the authenticated reader.
+        if not re.fullmatch(
+            r'https://(?:frienden|sermo)\.(?:jyonn\.space|6-79\.cn)/app/menu\?letter='
+            r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', url or '',
+        ):
+            return None
+        return dict(url=url, title='年末来信', site_name='Frienden', provider_data={'provider': 'annual-letter'})
+
+    @classmethod
     def normalize_public_url(cls, url: str):
-        pagora_reference = pagora.preview(url)
-        if pagora_reference:
-            return pagora_reference['url']
+        reference = cls.letter_preview(url) or pagora.preview(url)
+        if reference:
+            return reference['url']
         parsed = urlparse((url or '').strip())
         if parsed.scheme not in ('http', 'https') or not parsed.netloc:
             return None
@@ -559,11 +569,11 @@ class LinkPreview(models.Model):
         if not url:
             return None
 
-        pagora_reference = pagora.preview(url)
-        if pagora_reference:
+        reference = cls.letter_preview(url) or pagora.preview(url)
+        if reference:
             preview, _ = cls.objects.get_or_create(
                 url_hash=cls.hash_url(url),
-                defaults={**pagora_reference, 'status': LinkPreviewStatusChoice.READY, 'fetched_at': timezone.now()},
+                defaults={**reference, 'status': LinkPreviewStatusChoice.READY, 'fetched_at': timezone.now()},
             )
             return preview
 

@@ -2,7 +2,8 @@
 from datetime import datetime, time, timedelta, timezone as datetime_timezone
 from zoneinfo import ZoneInfo
 
-from django.db.models import Case, Count, DateTimeField, ExpressionWrapper, F, TimeField, Value, When
+from django.core.cache import cache
+from django.db.models import Case, Count, DateTimeField, ExpressionWrapper, F, Max, Q, Sum, TimeField, Value, When
 from django.db.models.functions import Cast, ExtractHour, TruncDate, TruncSecond
 from django.utils import timezone
 
@@ -10,12 +11,16 @@ from Chat.models import Chat, ChatMemberStatusChoice, ChatPurposeChoice, ChatTyp
 from Message.models import Message, MessageTypeChoice
 from Square.models import Statement, StatementComment, StatementLike
 from Sticker.models import ManagedResource, StickerAsset, StickerSeries
+from Activity.models import FourPlayerResult, LandlordRoundResult
+from Chat.voice_models import VoiceCall, GroupVoiceParticipant
+from Friendship.models import Friendship, FriendshipStatusChoice
+from TravelMap.models import MapCheckIn
 
 
 YEAR = 2026
 SHANGHAI = ZoneInfo('Asia/Shanghai')
 START = datetime(YEAR, 1, 1, tzinfo=SHANGHAI)
-CUTOFF = datetime(YEAR, 12, 21, tzinfo=SHANGHAI)
+CUTOFF = datetime(YEAR, 12, 24, tzinfo=SHANGHAI)
 MESSAGE_FORMATS = {
     MessageTypeChoice.TEXT: 'text',
     MessageTypeChoice.IMAGE: 'image',
@@ -100,12 +105,70 @@ def favorite_public_sticker(messages, request):
     return {'uri': asset.resource_uri(request), 'count': counts[asset_id]} if asset else None
 
 
-def summarize(user, *, now=None, request=None):
+def personal_pages(user, end, report):
+    """The same positive-only projection drives the reader and the share allowlist."""
+    pages = []
+
+    def page(key, **values):
+        fields = {k: v for k, v in values.items() if v}
+        if fields:
+            pages.append({'id': key, 'fields': fields})
+
+    a = report['chat_activity']
+    if report['personal_message_count']:
+        page('flight', first=a['first_day'], messages=report['personal_message_count'],
+             chats=report['conversation_count'])
+        streak = a['longest_streak']
+        busiest = a['busiest_day']
+        page('days', days=report['active_days'], streak=streak['days'] if streak['days'] > 1 else None,
+             busiest=busiest['date'], peak=busiest['count'])
+        peak = a['peak_hour']
+        page('clock', hour=f"{peak['hour']:02}:00" if peak else None, nights=a['night_count'],
+             late=report['latest_local_time'][11:16] if a['night_count'] else None)
+        page('album', **{k: a['formats'][k] for k in ('image', 'video', 'sticker', 'share')})
+        page('words', **{k: a['formats'][k] for k in ('text', 'audio', 'file', 'location')})
+        favorite = report['favorite_chat']
+        # A conversation title or another member's name stays in the author's copy.
+        page('company', direct=a['direct_count'], group=a['group_count'], favorite=favorite['count'])
+
+    friends = Friendship.objects.filter(
+        Q(user_low=user) | Q(user_high=user), space_id=user.space_id, status=FriendshipStatusChoice.ACCEPTED,
+        user_low__is_deleted=False, user_high__is_deleted=False, is_system_locked=False,
+        responded_at__gte=START, responded_at__lt=end,
+    ).count()
+    page('friends', friends=friends)
+    calls = VoiceCall.objects.filter(Q(caller=user) | Q(callee=user), connected_at__gte=START,
+                                     ended_at__lt=end, duration_seconds__gt=0).aggregate(
+        calls=Count('id'), seconds=Sum('duration_seconds'), longest=Max('duration_seconds'))
+    group_seconds = GroupVoiceParticipant.objects.filter(
+        user=user, joined_at__gte=START, left_at__lt=end,
+    ).aggregate(total=Sum('duration_seconds'))['total']
+    page('voice', **calls, groupSeconds=group_seconds)
+    page('square', **(report['square'] or {}))
+    games = [model.objects.filter(user=user, finished_at__gte=START, finished_at__lt=end).aggregate(
+        rounds=Count('id'), wins=Count('id', filter=Q(won=True)),
+    ) for model in (LandlordRoundResult, FourPlayerResult)]
+    page('games', rounds=sum(g['rounds'] for g in games), wins=sum(g['wins'] for g in games))
+    places = MapCheckIn.objects.filter(user=user, checked_at__gte=START, checked_at__lt=end)
+    page('travel', regions=places.count(), countries=places.values('country_code').order_by().distinct().count())
+    return pages
+
+
+def community_totals(messages, end):
+    # Only cache anonymous totals, never a member's report or their sticker URLs.
+    key = f'letter:totals:{YEAR}:{end.isoformat()}'
+    def aggregate():
+        return messages.aggregate(messages=Count('id'), spaces=Count('chat__space_id', distinct=True))
+    return cache.get_or_set(key, aggregate, 3600) if end == CUTOFF else aggregate()
+
+
+def summarize(user, *, now=None, request=None, personal_only=False):
     end = min(now or timezone.now(), CUTOFF)
-    space_messages = Message.objects.filter(
-        chat__space_id=user.space_id, chat__is_deleted=False, chat__purpose=ChatPurposeChoice.NORMAL,
+    messages = Message.objects.filter(
+        chat__is_deleted=False, chat__purpose=ChatPurposeChoice.NORMAL,
         is_deleted=False, type__in=tuple(MESSAGE_FORMATS), created_at__gte=START, created_at__lt=end,
     )
+    space_messages = messages.filter(chat__space_id=user.space_id)
     own_messages = space_messages.filter(
         user=user, chat__chat_members__user=user, chat__chat_members__status=ChatMemberStatusChoice.ACTIVE,
     )
@@ -148,10 +211,9 @@ def summarize(user, *, now=None, request=None):
             ).count(),
             'received_likes': StatementLike.objects.filter(statement__in=statements, **period).exclude(user=user).count(),
         }
-    return {
+    report = {
         'year': YEAR,
         'through': end.isoformat(),
-        'space_message_count': space_messages.count(),
         'personal_message_count': sum(monthly_counts),
         'active_days': len(daily_totals),
         'monthly_message_counts': monthly_counts,
@@ -159,6 +221,13 @@ def summarize(user, *, now=None, request=None):
         'chat_activity': chat_activity(own_messages, daily_totals, wall_clock),
         'square': square,
         'favorite_chat': favorite_chat,
-        'favorite_public_sticker': favorite_public_sticker(space_messages, request),
         'latest_local_time': latest.astimezone(SHANGHAI).isoformat() if latest else None,
     }
+    report['pages'] = personal_pages(user, end, report)
+    if not personal_only:
+        totals = space_messages.aggregate(messages=Count('id'), speakers=Count('user_id', distinct=True),
+                                          chats=Count('chat_id', distinct=True))
+        report.update(space_message_count=totals['messages'], space_totals=totals,
+                      favorite_public_sticker=favorite_public_sticker(space_messages, request),
+                      site_totals=community_totals(messages, end))
+    return report

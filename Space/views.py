@@ -11,7 +11,7 @@ from notificator import NotificatorAPIError
 from smartdjango import analyse
 
 from Space.admission import application_for_receipt, invite_code, receipt_hash, review_application
-from Space.models import Space, SpaceJoinApplication, SpaceOperator
+from Space.models import AnnualLetterPage, Space, SpaceJoinApplication, SpaceOperator
 from Space.models import SpaceEmailVerificationCode, SpaceEmailCodePurposeChoice, SpacePhoneVerificationCode
 from Space.params import (
     SpaceParams,
@@ -337,6 +337,48 @@ class SpaceMeView(View):
         return request.user.space.json()
 
 
+def letter_response(body):
+    response = JsonResponse({'identifier': 'OK', 'body': body})
+    add_never_cache_headers(response)
+    return response
+
+
+class AnnualLetterShareView(View):
+    @staticmethod
+    def check_access(user, peer):
+        if not user.space.annual_recap_available or user.pk == peer or peer > 2**63 - 1:
+            raise SpaceErrors.LETTER_UNAVAILABLE
+        low, high = sorted((user.pk, peer))
+        if not Friendship.objects.filter(
+            space_id=user.space_id, user_low_id=low, user_high_id=high,
+            user_low__is_deleted=False, user_high__is_deleted=False,
+            status=FriendshipStatusChoice.ACCEPTED, is_system_locked=False,
+        ).exists():
+            raise SpaceErrors.LETTER_UNAVAILABLE
+
+    @auth.require_user
+    def post(self, request: Request, peer, page):
+        from Space.annual_recap import summarize
+        self.check_access(request.user, peer)
+        report = summarize(request.user, personal_only=True)
+        selected = next((item for item in report['pages'] if item['id'] == page), None)
+        if selected is None:
+            raise SpaceErrors.LETTER_UNAVAILABLE
+        snapshot = {'year': report['year'], 'through': report['through'], 'page': selected}
+        row = AnnualLetterPage.objects.create(author=request.user, recipient_id=peer, snapshot=snapshot)
+        return letter_response({'key': str(row.pk)})
+
+    @auth.require_user
+    def get(self, request: Request, key):
+        row = AnnualLetterPage.objects.select_related('author').filter(
+            Q(author=request.user) | Q(recipient=request.user), pk=key,
+        ).first()
+        if not row:
+            raise SpaceErrors.LETTER_UNAVAILABLE
+        self.check_access(request.user, row.recipient_id if row.author_id == request.user.pk else row.author_id)
+        return letter_response({**row.snapshot, 'name': row.author.name})
+
+
 class AnnualRecapView(View):
     @auth.require_user
     def get(self, request: Request):
@@ -344,9 +386,7 @@ class AnnualRecapView(View):
 
         if not request.user.space.annual_recap_available:
             raise SpaceErrors.ANNUAL_RECAP_NOT_GRANTED
-        response = JsonResponse({'identifier': 'OK', 'body': summarize(request.user, request=request)})
-        add_never_cache_headers(response)
-        return response
+        return letter_response(summarize(request.user, request=request))
 
 
 class SpaceAdminSettingsView(View):

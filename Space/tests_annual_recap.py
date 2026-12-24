@@ -2,9 +2,11 @@ import json
 from datetime import datetime, timedelta
 
 from django.test import TestCase
+from django.core.cache import cache
+from Friendship.models import Friendship, FriendshipStatusChoice
 
 from Chat.models import Chat, ChatMember, ChatMemberStatusChoice, ChatTypeChoice
-from Message.models import Message, MessageTypeChoice
+from Message.models import LinkPreview, Message, MessageTypeChoice
 from Space.annual_recap import CUTOFF, START, summarize
 from Space.models import Space, SpaceFeatureGrant, SpaceFeatureKeyChoice
 from Square.models import Statement, StatementComment, StatementLike, StatementVisibilityChoice
@@ -15,6 +17,7 @@ from utils.auth import get_login_token, get_space_login_token
 
 class AnnualRecapTests(TestCase):
     def setUp(self):
+        cache.delete(f'letter:totals:2026:{CUTOFF.isoformat()}')
         self.space = Space.objects.create(name='Recap', slug='recap', email='recap@example.test')
         self.user = User.create(self.space, 'Member')
         self.chat = Chat.objects.create(space=self.space, chat_type=ChatTypeChoice.GROUP, created_by=self.user)
@@ -64,7 +67,43 @@ class AnnualRecapTests(TestCase):
         self.assertIsNone(result['square'])
         self.assertEqual(result['favorite_chat'], {'chat_id': self.chat.id, 'count': 1, 'name': None})
         self.assertEqual(result['chat_activity']['formats']['text'], 1)
-        self.assertEqual(result['chat_activity']['busiest_day'], {'date': '2026-12-20', 'count': 1})
+        self.assertEqual(result['chat_activity']['busiest_day'], {'date': '2026-12-23', 'count': 1})
+        self.assertEqual(result['space_totals'], {'messages': 2, 'speakers': 2, 'chats': 1})
+        self.assertTrue(all(all(page['fields'].values()) for page in result['pages']))
+
+    def test_recipient_only_snapshot_and_access_revocation(self):
+        SpaceFeatureGrant.set_granted(self.space, SpaceFeatureKeyChoice.ANNUAL_RECAP, True, 'root@example.test')
+        self.assertEqual(self.enable().status_code, 200)
+        friend = User.create(self.space, 'Friend')
+        outsider = User.create(self.space, 'Stranger')
+        def auth(user):
+            return dict(HTTP_AUTHORIZATION='Bearer ' + get_login_token(user)['auth'])
+        base = '/spaces/annual-recap/share/%s/' % friend.pk
+        self.assertEqual(self.client.post(base + 'flight', **auth(self.user)).status_code, 403)
+        pair = Friendship.objects.create(space=self.space, user_low=self.user, user_high=friend,
+                                         status=FriendshipStatusChoice.ACCEPTED, responded_at=START)
+        row = Message.objects.create(chat=self.chat, user=self.user, type=MessageTypeChoice.TEXT, content='secret')
+        Message.objects.filter(pk=row.pk).update(created_at=START)
+        self.assertEqual(self.client.post(base + 'site', **auth(self.user)).status_code, 403)
+        result = self.client.post(base + 'flight', **auth(self.user))
+        self.assertEqual(result.status_code, 200)
+        url = '/spaces/annual-recap/page/' + result.json()['body']['key']
+        for origin in ('https://frienden.6-79.cn', 'https://sermo.jyonn.space'):
+            link = origin + '/app/menu?letter=' + result.json()['body']['key']
+            self.assertIsNone(LinkPreview.letter_preview(link + '&x=y'))
+            card = LinkPreview.queue_for_text(link)
+            self.assertEqual(card.jsonl()['provider_data'], {'provider': 'annual-letter'})
+        for viewer in (friend, self.user):
+            response = self.client.get(url, **auth(viewer))
+            self.assertIn('no-store', response['Cache-Control'])
+            body = response.json()['body']
+            self.assertEqual(set(body), {'name', 'year', 'through', 'page'})
+            self.assertEqual(body['page']['id'], 'flight')
+            self.assertEqual(set(body['page']['fields']), {'messages', 'first', 'chats'})
+            self.assertNotIn('secret', str(body))
+        self.assertEqual(self.client.get(url, **auth(outsider)).status_code, 403)
+        pair.delete()
+        self.assertEqual(self.client.get(url, **auth(friend)).status_code, 403)
         self.assertNotIn('Private text', str(result))
 
     def test_month_boundaries_and_current_chat_membership(self):

@@ -1,5 +1,6 @@
 import datetime
 import threading
+import uuid
 
 from django.db import transaction
 from django.utils import timezone
@@ -9,6 +10,15 @@ import smartdjango.models as models
 from smartdjango import Choice
 
 from Space.validators import SpaceValidator, SpaceErrors
+
+
+class AnnualLetterPage(models.Model):
+    """One deliberately shared page. Never persist a full report here."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    author = models.ForeignKey('User.User', on_delete=models.CASCADE, related_name='+')
+    recipient = models.ForeignKey('User.User', on_delete=models.CASCADE, related_name='+')
+    snapshot = models.JSONField()
+    created_at = models.DateTimeField(auto_now_add=True)
 
 
 def default_level_names():
