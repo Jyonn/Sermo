@@ -373,6 +373,7 @@ class AnnualLetterShareView(View):
 
     @auth.require_user
     def get(self, request: Request, key):
+        from Space.annual_recap import letter_portrait
         row = AnnualLetterPage.objects.select_related('author').filter(
             Q(author=request.user) | Q(recipient=request.user), pk=key,
         ).first()
@@ -384,7 +385,7 @@ class AnnualLetterShareView(View):
             page = {**page, 'stickers': [
                 {**item, 'uri': request.build_absolute_uri(item['uri'])} for item in page['stickers']
             ]}
-        return letter_response({**row.snapshot, 'page': page, 'name': row.author.name})
+        return letter_response({**row.snapshot, 'page': page, **letter_portrait(row.author)})
 
 
 class AnnualRecapView(View):

@@ -7,6 +7,7 @@ from User.models import User
 from Sticker.models import StickerSeries, UserSticker, StickerAsset
 from Sticker.series import StickerSeriesAssignView, StickerSeriesDetailView, series_name
 from Sticker.library import sticker_library_payload
+from utils.auth import get_login_token, get_platform_admin_token
 
 
 class StickerSeriesTests(TestCase):
@@ -14,6 +15,8 @@ class StickerSeriesTests(TestCase):
         space=Space.objects.create(name='Series',slug='series',email='series@example.com',admin_phone_verified_at=timezone.now())
         self.user=User.create(space,'Owner',email='owner@example.com',verified=True)
         self.other=User.create(space,'Other',email='other@example.com',verified=True)
+        self.member_claims = get_login_token(self.user)['data']
+        self.admin_claims = get_platform_admin_token('admin@example.com')['data']
         self.group=StickerSeries.objects.create(user=self.user,name='小哀')
         self.foreign=StickerSeries.objects.create(user=self.other,name='Private')
         asset=StickerAsset.objects.create(content_hash='f'*64,storage_key='frienden/messages/sticker/fixture.webp')
@@ -26,7 +29,7 @@ class StickerSeriesTests(TestCase):
         return request
 
     def invoke(self,view,value,**kwargs):
-        with patch('utils.auth.decrypt',return_value={'user_id':self.user.id,'space_id':self.user.space_id}):
+        with patch('utils.auth.decrypt',return_value=self.member_claims):
             return view.as_view()(self.request(value),**kwargs)
 
     def test_weighted_names_reject_overlong_and_invalid(self):
@@ -54,12 +57,12 @@ class StickerSeriesTests(TestCase):
         self.group.draft_assets=[self.row.asset_id]
         self.group.published_snapshot={'name':'小哀','asset_ids':[self.row.asset_id],'descriptions':{str(self.row.asset_id):'开心'}};self.group.save()
         self.invoke(StickerSeriesDetailView,{'descriptions':{str(self.row.asset_id):'难过'}},series_id=self.group.id)
-        with patch('utils.auth.decrypt',return_value={'user_id':self.user.id}):
+        with patch('utils.auth.decrypt',return_value=self.member_claims):
             response=StickerPackView.as_view()(RequestFactory().get('/',HTTP_AUTHORIZATION='Bearer fixture'),series_id=self.group.id)
         self.assertEqual(response['assets'][0]['description'],'开心')
         with self.captureOnCommitCallbacks(execute=True),patch('utils.notificator_integration.send_sticker_series_review_mail'):
             self.invoke(StickerSeriesDetailView,{'action':'submit'},series_id=self.group.id)
-        with patch('utils.auth.decrypt',return_value={'email':'admin@example.com'}):
+        with patch('utils.auth.decrypt',return_value=self.admin_claims):
             StickerPackReviewView.as_view()(self.request({'approved':True}),series_id=self.group.id)
         self.group.refresh_from_db();self.assertEqual(self.group.published_snapshot['descriptions'][str(self.row.asset_id)],'难过')
 
@@ -79,7 +82,7 @@ class StickerSeriesTests(TestCase):
 
     def test_deleting_series_preserves_sticker_and_shared_asset(self):
         self.row.series=self.group;self.row.save()
-        with patch('utils.auth.decrypt',return_value={'user_id':self.user.id,'space_id':self.user.space_id}):
+        with patch('utils.auth.decrypt',return_value=self.member_claims):
             request=RequestFactory().delete('/',HTTP_AUTHORIZATION='Bearer fixture')
             StickerSeriesDetailView.as_view()(request,series_id=self.group.id)
         self.row.refresh_from_db();self.assertIsNone(self.row.series_id)
@@ -118,9 +121,9 @@ class StickerSeriesTests(TestCase):
         with self.assertRaises(Exception):self.invoke(StickerSeriesAssignView,{'sticker_ids':[self.row.id],'series_id':second.id})
         # Deleting the approved collection is itself a reviewed operation.
         with self.captureOnCommitCallbacks(execute=True),patch('utils.notificator_integration.send_sticker_series_review_mail'):
-            with patch('utils.auth.decrypt',return_value={'user_id':self.user.id}):
+            with patch('utils.auth.decrypt',return_value=self.member_claims):
                 StickerSeriesDetailView.as_view()(RequestFactory().delete('/',HTTP_AUTHORIZATION='Bearer fixture'),series_id=self.group.id)
-        with patch('utils.auth.decrypt',return_value={'email':'admin@example.com'}):
+        with patch('utils.auth.decrypt',return_value=self.admin_claims):
             StickerPackReviewView.as_view()(self.request({'approved':True}),series_id=self.group.id)
         self.invoke(StickerSeriesAssignView,{'sticker_ids':[self.row.id],'series_id':second.id})
 
@@ -132,12 +135,12 @@ class StickerSeriesTests(TestCase):
         notify.assert_called_once()
         with self.assertRaises(Exception):self.invoke(StickerSeriesDetailView,{'name':'Changed'},series_id=self.group.id)
         review=self.request({'approved':True})
-        with patch('utils.auth.decrypt',return_value={'email':'admin@example.com'}):StickerPackReviewView.as_view()(review,series_id=self.group.id)
+        with patch('utils.auth.decrypt',return_value=self.admin_claims):StickerPackReviewView.as_view()(review,series_id=self.group.id)
         self.group.refresh_from_db();self.assertEqual(self.group.published_snapshot['name'],'小哀')
         self.invoke(StickerSeriesDetailView,{'name':'NewName'},series_id=self.group.id)
         self.group.refresh_from_db();self.assertEqual(self.group.published_snapshot['name'],'小哀')
         with self.captureOnCommitCallbacks(execute=True),patch('utils.notificator_integration.send_sticker_series_review_mail'):
-            with patch('utils.auth.decrypt',return_value={'user_id':self.user.id}):
+            with patch('utils.auth.decrypt',return_value=self.member_claims):
                 StickerSeriesDetailView.as_view()(RequestFactory().delete('/',HTTP_AUTHORIZATION='Bearer fixture'),series_id=self.group.id)
         self.group.refresh_from_db();self.assertEqual(self.group.pending_snapshot['action'],'delete')
         self.assertIsNotNone(self.group.published_snapshot)
@@ -166,7 +169,7 @@ class StickerSeriesTests(TestCase):
         with self.captureOnCommitCallbacks(execute=True),patch('utils.notificator_integration.send_sticker_series_review_mail'):
             self.invoke(StickerSeriesDetailView,{'action':'submit'},series_id=self.group.id)
         self.assertNotEqual(self.client.post(f'/platform-admin/sticker-packs/{self.group.id}',data='{}',content_type='application/json').status_code,200)
-        with patch('utils.auth.decrypt',return_value={'email':'admin@example.com'}):
+        with patch('utils.auth.decrypt',return_value=self.admin_claims):
             StickerPackReviewView.as_view()(self.request({'approved':False,'note':'Please revise'}),series_id=self.group.id)
         self.group.refresh_from_db()
         self.assertEqual(self.group.published_snapshot['name'],'Original')

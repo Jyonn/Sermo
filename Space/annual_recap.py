@@ -13,6 +13,7 @@ from django.utils import timezone
 from Chat.models import Chat, ChatMemberStatusChoice, ChatPurposeChoice, ChatTypeChoice
 from Message.models import Message, MessageTypeChoice
 from Square.models import Statement, StatementComment, StatementLike, StatementVisibilityChoice
+from Sticker.library import global_explore_assets
 from Sticker.models import ManagedResource, StickerAsset, StickerSeries
 from Activity.models import FourPlayerResult, LandlordRoundResult
 from Chat.voice_models import VoiceCall, GroupVoiceParticipant
@@ -90,6 +91,9 @@ def public_sticker_ids():
         for snapshot in StickerSeries.objects.exclude(published_snapshot=None).values_list('published_snapshot', flat=True).iterator()
         for asset_id in snapshot.get('asset_ids', ())
     }
+    # Include community uploads and collected images even if the reader owns
+    # them. Only the message query, never the uploader, determines the space.
+    public_ids.update(global_explore_assets().order_by().values_list('pk', flat=True))
     public_ids.update(ManagedResource.objects.filter(
         collection__published=True, collection__category='emoji', enabled=True, sticker_asset__isnull=False,
     ).values_list('sticker_asset_id', flat=True))
@@ -126,7 +130,11 @@ def sticker_items(ranking, request):
     return [{'uri': StickerAsset(pk=pk).resource_uri(request), 'count': count} for pk, count in ranking]
 
 
-def personal_pages(user, end, report):
+def letter_portrait(user):
+    return user.dictify('name', 'avatar_uri', 'avatar_cache_key')
+
+
+def personal_pages(user, end, report, *, portraits=None):
     """The same positive-only projection drives the reader and the share allowlist."""
     pages = []
 
@@ -152,12 +160,18 @@ def personal_pages(user, end, report):
         # A conversation title or another member's name stays in the author's copy.
         page('company', direct=a['direct_count'], group=a['group_count'], favorite=favorite['count'])
 
-    friends = Friendship.objects.filter(
+    friendships = Friendship.objects.filter(
         Q(user_low=user) | Q(user_high=user), space_id=user.space_id, status=FriendshipStatusChoice.ACCEPTED,
         user_low__is_deleted=False, user_high__is_deleted=False, is_system_locked=False,
         responded_at__gte=START, responded_at__lt=end,
-    ).count()
-    page('friends', friends=friends)
+    )
+    page('friends', friends=friendships.count())
+    if portraits is not None:
+        recent = friendships.select_related('user_low', 'user_high').order_by('-responded_at', '-id')[:6]
+        portraits['friends'] = [
+            letter_portrait(pair.user_high if pair.user_low_id == user.pk else pair.user_low)
+            for pair in recent
+        ]
     calls = VoiceCall.objects.filter(Q(caller=user) | Q(callee=user), connected_at__gte=START,
                                      ended_at__lt=end, duration_seconds__gt=0).aggregate(
         calls=Count('id'), seconds=Sum('duration_seconds'), longest=Max('duration_seconds'))
@@ -232,14 +246,23 @@ def summarize(user, *, now=None, request=None, personal_only=False):
     conversation_totals = list(own_messages.order_by().values('chat_id').annotate(
         count=Count('id'),
     ).order_by('-count', 'chat_id'))
+    # Portraits belong to the reader, never to a shareable page or the shared aggregate cache.
+    portraits = None
+    if not personal_only:
+        official = user.space.official_user
+        portraits = {'self': letter_portrait(user),
+                     'space': letter_portrait(official) if official and not official.is_deleted else None}
     favorite_chat = conversation_totals[0] if conversation_totals else None
-    if favorite_chat:
+    if favorite_chat and portraits is not None:
         chat = Chat.objects.get(pk=favorite_chat['chat_id'])
+        members = chat.ordered_members()
         favorite_chat['name'] = chat.title
         if chat.direct:
-            favorite_chat['name'] = chat.chat_members.filter(
-                status=ChatMemberStatusChoice.ACTIVE, user__is_deleted=False,
-            ).exclude(user=user).order_by('id').values_list('user__name', flat=True).first()
+            peer = members.exclude(user=user).first()
+            favorite_chat['name'] = peer.user.name if peer else None
+            portraits['peer'] = letter_portrait(peer.user) if peer else None
+        else:
+            portraits['group'] = [letter_portrait(m.user) for m in members[:4]]
     # Rank times after midnight as part of the previous night. For equal
     # clock seconds, keep the most recent actual message.
     latest = own_messages.annotate(
@@ -277,10 +300,11 @@ def summarize(user, *, now=None, request=None, personal_only=False):
         'favorite_chat': favorite_chat,
         'latest_local_time': latest.astimezone(SHANGHAI).isoformat() if latest else None,
     }
-    report['pages'] = personal_pages(user, end, report)
+    report['pages'] = personal_pages(user, end, report, portraits=portraits)
     favorites = sticker_ranking(own_messages, limit=3) if report['chat_activity']['formats']['sticker'] else []
     report['top_stickers'] = sticker_items(favorites, request)
     if not personal_only:
+        report['portraits'] = portraits
         public_ids = public_sticker_ids()
         catalog = hashlib.sha256(str(sorted(public_ids)).encode()).hexdigest()[:16]
 

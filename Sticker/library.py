@@ -18,12 +18,17 @@ def sticker_library_payload(user, offset, limit, request=None, series_id=None):
     return dict(items=[row.jsonl(request=request) for row in rows], has_more=len(page) > limit, next_offset=offset + len(rows))
 
 
+def global_explore_assets():
+    """Community stickers visible across spaces, before filtering for a viewer."""
+    return StickerAsset.objects.filter(managed_resources__isnull=True, owners__in_home=True).distinct()
+
+
 def sticker_explore_payload(user, offset, limit, request=None):
     owned_asset_ids = UserSticker.objects.filter(user=user,in_home=True).values('asset_id')
     source_user_id = UserSticker.objects.filter(asset_id=OuterRef('pk')).order_by(
         'created_at', 'id',
     ).values('user_id')[:1]
-    asset_queryset = StickerAsset.objects.filter(managed_resources__isnull=True,owners__in_home=True).distinct().exclude(id__in=owned_asset_ids).annotate(
+    asset_queryset = global_explore_assets().exclude(id__in=owned_asset_ids).annotate(
         source_user_id=Subquery(source_user_id),
     )
     page = list(asset_queryset.order_by('-created_at', '-id')[offset:offset + limit + 1])

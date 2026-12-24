@@ -10,7 +10,7 @@ from Message.models import LinkPreview, Message, MessageTypeChoice
 from Space.annual_recap import CUTOFF, START, summarize
 from Space.models import Space, SpaceFeatureGrant, SpaceFeatureKeyChoice
 from Square.models import Statement, StatementComment, StatementLike, StatementVisibilityChoice
-from Sticker.models import StickerAsset, StickerSeries
+from Sticker.models import StickerAsset, StickerSeries, UserSticker
 from User.models import User
 from utils.auth import get_login_token, get_space_login_token
 
@@ -91,6 +91,29 @@ class AnnualRecapTests(TestCase):
             self.assertNotIn('not public', str(pages))
             self.assertNotIn('Stranger', str(pages))
 
+    def test_portraits_match_recipient_space_friends_and_favorite_chat(self):
+        official = self.space.ensure_official_user()
+        peer = User.create(self.space, 'New friend')
+        Friendship.objects.create(space=self.space, user_low=self.user, user_high=peer,
+                                  status=FriendshipStatusChoice.ACCEPTED, responded_at=START)
+        ChatMember.objects.create(chat=self.chat, user=peer, status=ChatMemberStatusChoice.ACTIVE)
+        msg = Message.objects.create(chat=self.chat, user=self.user, type=MessageTypeChoice.TEXT, content='x')
+        Message.objects.filter(pk=msg.pk).update(created_at=START)
+        report = summarize(self.user, now=CUTOFF)
+        faces = report['portraits']
+        self.assertEqual(faces['self']['avatar_uri'], self.user.avatar_uri)
+        self.assertEqual(faces['space']['avatar_uri'], official.avatar_uri)
+        self.assertEqual([p['name'] for p in faces['friends']], [peer.name])
+        self.assertCountEqual([p['name'] for p in faces['group']], [self.user.name, peer.name])
+        self.assertNotIn(peer.name, str(report['pages']))
+        self.chat.chat_type = ChatTypeChoice.DIRECT
+        self.chat.save(update_fields=['chat_type'])
+        report = summarize(self.user, now=CUTOFF)
+        self.assertEqual(report['portraits']['peer']['avatar_uri'], peer.avatar_uri)
+        self.assertEqual(report['favorite_chat']['name'], peer.name)
+        self.assertNotIn('group', report['portraits'])
+        self.assertNotIn('portraits', summarize(self.user, now=CUTOFF, personal_only=True))
+
     def test_recipient_only_snapshot_and_access_revocation(self):
         SpaceFeatureGrant.set_granted(self.space, SpaceFeatureKeyChoice.ANNUAL_RECAP, True, 'root@example.test')
         self.assertEqual(self.enable().status_code, 200)
@@ -117,7 +140,9 @@ class AnnualRecapTests(TestCase):
             response = self.client.get(url, **auth(viewer))
             self.assertIn('no-store', response['Cache-Control'])
             body = response.json()['body']
-            self.assertEqual(set(body), {'name', 'year', 'through', 'page'})
+            self.assertEqual(set(body), {'name', 'avatar_uri', 'avatar_cache_key', 'year', 'through', 'page'})
+            self.assertEqual(body['avatar_uri'], self.user.avatar_uri)
+            self.assertNotIn('portraits', body)
             self.assertEqual(body['page']['id'], 'flight')
             self.assertEqual(set(body['page']['fields']), {'messages', 'first', 'chats'})
             self.assertNotIn('secret', str(body))
@@ -169,7 +194,7 @@ class AnnualRecapTests(TestCase):
         self.assertEqual(result['square'], {'posts': 1, 'comments': 2, 'received_likes': 1})
         self.assertNotIn('Personal post', str(result))
 
-    def test_only_published_stickers_can_appear_in_space_recap(self):
+    def test_unlisted_stickers_do_not_appear_in_collective_recaps(self):
         public = StickerAsset.objects.create(content_hash='a' * 64, storage_key='public.png')
         private = StickerAsset.objects.create(content_hash='b' * 64, storage_key='private.png')
         StickerSeries.objects.create(user=self.user, name='Published',
@@ -185,6 +210,32 @@ class AnnualRecapTests(TestCase):
                                                   {'uri': public.resource_uri(), 'count': 1}])
         StickerSeries.objects.update(published_snapshot=None)
         self.assertIsNone(summarize(self.user, now=CUTOFF)['site_favorite_public_sticker'])
+
+    def test_global_explore_uploads_rank_by_sends_even_outside_the_uploaders_space(self):
+        elsewhere = Space.objects.create(name='Elsewhere', slug='elsewhere', email='remote@example.test')
+        other = User.create(elsewhere, 'Uploader')
+        remote = Chat.objects.create(space=elsewhere, chat_type=ChatTypeChoice.GROUP, created_by=other)
+        upload, draft, pack = [StickerAsset.objects.create(content_hash=c * 64, storage_key=c+'.png')
+                               for c in '789']
+        UserSticker.objects.create(user=other, asset=upload, is_uploaded=True)
+        UserSticker.objects.create(user=other, asset=draft, is_uploaded=True, in_home=False)
+        StickerSeries.objects.create(user=other, name='Published', published_snapshot={'asset_ids': [pack.pk]})
+        for asset, n, sender, room in [(upload, 3, self.user, self.chat), (upload, 2, other, remote),
+                                        (draft, 6, self.user, self.chat), (pack, 1, self.user, self.chat)]:
+            for _ in range(n):
+                msg = Message.objects.create(user=sender, chat=room, type=MessageTypeChoice.STICKER,
+                                             content=json.dumps({'asset_id': asset.pk}))
+                Message.objects.filter(pk=msg.pk).update(created_at=START)
+        report = summarize(self.user, now=CUTOFF)
+        self.assertEqual(report['favorite_public_sticker'], {'uri': upload.resource_uri(), 'count': 3})
+        self.assertEqual(report['site_favorite_public_sticker'], {'uri': upload.resource_uri(), 'count': 5})
+        # Collecting the same asset must neither exclude it for this viewer nor multiply sends.
+        UserSticker.objects.create(user=self.user, asset=upload)
+        self.assertEqual(summarize(other, now=CUTOFF)['site_favorite_public_sticker'],
+                         report['site_favorite_public_sticker'])
+        UserSticker.objects.filter(asset=upload).update(in_home=False)
+        self.assertEqual(summarize(self.user, now=CUTOFF)['site_favorite_public_sticker'],
+                         {'uri': pack.resource_uri(), 'count': 1})
 
     def test_sticker_ranks_keep_scopes_separate_and_skip_invalid_or_missing_assets(self):
         elsewhere = Space.objects.create(name='Other', slug='remote', email='elsewhere@example.test')
