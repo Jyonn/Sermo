@@ -349,11 +349,7 @@ class AnnualLetterShareView(View):
         if not user.space.annual_recap_available or user.pk == peer or peer > 2**63 - 1:
             raise SpaceErrors.LETTER_UNAVAILABLE
         low, high = sorted((user.pk, peer))
-        if not Friendship.objects.filter(
-            space_id=user.space_id, user_low_id=low, user_high_id=high,
-            user_low__is_deleted=False, user_high__is_deleted=False,
-            status=FriendshipStatusChoice.ACCEPTED, is_system_locked=False,
-        ).exists():
+        if not Friendship.accepted_relations_of(user).filter(user_low_id=low, user_high_id=high).exists():
             raise SpaceErrors.LETTER_UNAVAILABLE
 
     @auth.require_user

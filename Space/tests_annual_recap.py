@@ -114,6 +114,29 @@ class AnnualRecapTests(TestCase):
         self.assertNotIn('group', report['portraits'])
         self.assertNotIn('portraits', summarize(self.user, now=CUTOFF, personal_only=True))
 
+    def test_official_friend_can_send_and_receive_a_page_without_granting_other_members_access(self):
+        SpaceFeatureGrant.set_granted(self.space, SpaceFeatureKeyChoice.ANNUAL_RECAP, True, 'root@example.test')
+        self.assertEqual(self.enable().status_code, 200)
+        official = self.space.ensure_official_user()
+        stranger = User.create(self.space, 'Other member')
+        relation = Friendship.ensure_locked_friendship(official, self.user)
+        Friendship.ensure_locked_friendship(official, stranger)
+        self.assertTrue(relation.is_system_locked)
+        chat = Chat.get_or_create_direct(official, self.user)
+        def auth(user):
+            return dict(HTTP_AUTHORIZATION='Bearer ' + get_login_token(user)['auth'])
+        for sender, recipient in [(official, self.user), (self.user, official)]:
+            msg = Message.objects.create(chat=chat, user=sender, type=MessageTypeChoice.TEXT, content='Hello')
+            Message.objects.filter(pk=msg.pk).update(created_at=START)
+            self.assertIn(recipient, [peer for peer, _ in Friendship.friend_relations_of(sender)])
+            result = self.client.post(f'/spaces/annual-recap/share/{recipient.pk}/company', **auth(sender))
+            self.assertEqual(result.status_code, 200)
+            url = '/spaces/annual-recap/page/' + result.json()['body']['key']
+            self.assertEqual(self.client.get(url, **auth(recipient)).status_code, 200)
+            self.assertEqual(self.client.get(url, **auth(stranger)).status_code, 403)
+            self.assertEqual(self.client.post(f'/spaces/annual-recap/share/{recipient.pk}/missing',
+                                              **auth(sender)).status_code, 403)
+
     def test_recipient_only_snapshot_and_access_revocation(self):
         SpaceFeatureGrant.set_granted(self.space, SpaceFeatureKeyChoice.ANNUAL_RECAP, True, 'root@example.test')
         self.assertEqual(self.enable().status_code, 200)

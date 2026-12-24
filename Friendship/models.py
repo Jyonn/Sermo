@@ -384,17 +384,22 @@ class Friendship(models.Model):
         return friends
 
     @classmethod
-    def friend_relations_of(cls, user: User):
-        relations = cls.objects.filter(
-            space=user.space,
+    def accepted_relations_of(cls, user: User):
+        # System-locked contacts (including a space's official account) are
+        # accepted friends. The lock prevents removal, not communication.
+        return cls.objects.filter(
+            space_id=user.space_id,
             status=FriendshipStatusChoice.ACCEPTED,
+            user_low__is_deleted=False, user_high__is_deleted=False,
         ).filter(Q(user_low=user) | Q(user_high=user))
 
+    @classmethod
+    def friend_relations_of(cls, user: User):
+        relations = cls.accepted_relations_of(user)
         rows = []
         for relation in relations.select_related('user_low', 'user_high'):
             friend = relation.user_high if relation.user_low_id == user.id else relation.user_low
-            if not friend.is_deleted:
-                rows.append((friend, relation))
+            rows.append((friend, relation))
 
         rows.sort(
             key=lambda item: (
