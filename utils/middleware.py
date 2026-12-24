@@ -76,14 +76,15 @@ class APIPacker:
             '/messages/video-quality',
             '/users/refresh', '/users/logout',
             '/users/me', '/users/me/chat-quick-actions', '/users/me/permissions-quotas',
-            '/users/me/interface-preferences', '/users/me/presence/refresh',
+            '/users/me/interface-preferences', '/users/me/presence/refresh', '/users/me/presence/music',
             '/friends', '/friends/search', '/friends/operators', '/chats/submissions/recipients',
         }
         research_calendar = request.path.startswith('/research/') and (
             request.path.endswith('/calendar/') or '/chronelle/' in request.path
         )
         square_quality = request.path.startswith('/square/videos/') and request.path.rstrip('/').endswith('/quality')
-        if request.path.rstrip('/') in private_paths or request.path.startswith('/users/me/chronelle') or research_calendar or square_quality:
+        activities = request.path.startswith('/users/') and request.path.rstrip('/').endswith('/presence/activities')
+        if request.path.rstrip('/') in private_paths or request.path.startswith('/users/me/chronelle') or research_calendar or square_quality or activities:
             response['Cache-Control'] = 'no-store, private'
         if getattr(request, '_varies_on_message_accept', False):
             patch_vary_headers(response, ['Accept'])

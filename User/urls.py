@@ -4,6 +4,7 @@ from User.quick_actions import ChatQuickActionsView
 from User.interface_preferences import InterfacePreferencesView
 from User.home_city_views import HomeCityLocationView, HomeCityView, HomeCityWeatherView
 from User.presence import PresenceRefreshView
+from User.activity_presence import FriendActivitiesView, ListeningView
 from User.anonymous_persona_views import AnonymousPersonaView
 from User.permission_quotas import PersonalPermissionQuotaView
 from User.birthday_views import BirthdayView, BirthdaySeenView, BirthdayLetterOpenView, BirthdayLetterArchiveView
@@ -219,6 +220,8 @@ urlpatterns = [
     path('me/chat-quick-actions', ChatQuickActionsView.as_view(), name='chat quick actions'),
     path('me/interface-preferences', InterfacePreferencesView.as_view(), name='interface preferences'),
     path('me/presence/refresh', PresenceRefreshView.as_view(), name='refresh automatic presence'),
+    path('me/presence/music', ListeningView.as_view()),
+    path('<int:user_id>/presence/activities', FriendActivitiesView.as_view()),
     path('me/anonymous-identity', AnonymousPersonaView.as_view(), name='anonymous identity'),
     path('me/language', UserLanguagePreferenceView.as_view(), name='user language preference'),
 ]

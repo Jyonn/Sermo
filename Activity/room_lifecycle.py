@@ -181,18 +181,28 @@ def guard_entry(user, run, now, busy):
             raise busy
 
 
-def gaming(uid, now):
-    # Share one short-lived snapshot across all people in a contacts list.
-    key = 'activity:playing-users'
+def playing_game(uid, now):
+    # Share only the campaign, never the room code, seats or originating space.
+    key = 'activity:playing-campaigns:v1'
     users = None if connection.in_atomic_block else cache.get(key)
     if users is None:
-        users = set()
-        active = Q(run__ends_at__isnull=True) | Q(run__ends_at__gt=now)
+        users = {}
+        active = Q(run__campaign__enabled=True) & (Q(run__ends_at__isnull=True) | Q(run__ends_at__gt=now))
+        fields = ('run__campaign__key', 'run__campaign__title', 'run__campaign__title_en')
         for model in (LandlordTable, FourPlayerTable):
             rooms = model.objects.filter(active, status__in=PLAYING, updated_at__gt=now-IDLE)
-            users.update(rooms.values_list('seats__user_id', flat=True))
-        for pair in NumberDuel.objects.filter(active, status='playing', deadline__gt=now).values_list('host_id', 'guest_id'):
-            users.update(pair)
+            for player, *game in rooms.values_list('seats__user_id', *fields):
+                users[player] = game
+        duels = NumberDuel.objects.filter(active, status='playing', deadline__gt=now)
+        for host, guest, *game in duels.values_list('host_id', 'guest_id', *fields):
+            users[host] = users[guest] = game
         if not connection.in_atomic_block:
             cache.set(key, users, 2)
-    return uid in users
+    if uid in users:
+        campaign, title, title_en = users[uid]
+        return dict(key=campaign, title=title, title_en=title_en)
+    return None
+
+
+def gaming(uid, now):
+    return playing_game(uid, now) is not None

@@ -249,7 +249,9 @@ class CrossSpaceGamesTests(TestCase):
         for user in (self.host, self.observer):
             LandlordService.act(game, user, dict(action='join', code=code))
         self.host.interface_preferences = dict(presence_mode='busy')
-        self.assertEqual(public_presence(self.host)['presence_status'], 'gaming')
+        from Activity.room_lifecycle import playing_game
+        self.assertEqual(public_presence(self.host)['presence_status'], 'busy')
+        self.assertEqual(playing_game(self.host.pk, timezone.now())['key'], game)
         row.refresh_from_db()
         absent(41)
         call_command('tick_game_rooms')

@@ -55,14 +55,11 @@ def automatic_busy_until(preferences, now):
 
 
 def public_presence(user, now=None):
-    from Activity.room_lifecycle import gaming
     now = now or timezone.now()
     preferences = user.interface_preferences or {}
     mode = effective_presence_mode(preferences, now)
     if mode == 'invisible' or not user.is_alive_at(now):
         status = 'offline'
-    elif gaming(user.pk, now):
-        status = 'gaming'
     elif mode == 'busy' or automatic_busy_until(preferences, now) is not None:
         status = 'busy'
     else:

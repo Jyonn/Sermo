@@ -4410,6 +4410,14 @@ class OAuthAuthorizationRequest(models.Model):
     cancelled_at = models.DateTimeField(null=True, blank=True)
 
 
+class ListeningPresence(models.Model):
+    """One expiring current track per account, independent of worker process."""
+    user = models.OneToOneField(User, primary_key=True, on_delete=models.CASCADE)
+    playback_id = models.UUIDField()
+    track = models.JSONField()
+    expires_at = models.DateTimeField(db_index=True)
+
+
 class ChronelleAccount(models.Model):
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='chronelle_account')
     # Tokens and PKCE material are encrypted; never included in user serializers.

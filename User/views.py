@@ -172,7 +172,7 @@ class HeartbeatView(View):
         if request.GET.get('chat_date_magic') == '1':
             from Activity.room_lifecycle import gaming
             result = dict(chat_date_magic=chat_date_magic_windows(request.user))
-            if gaming(request.user.pk, timezone.now()):
+            if request.GET.get('gaming') != '0' and gaming(request.user.pk, timezone.now()):
                 result['gaming'] = True
             return result
         return OK

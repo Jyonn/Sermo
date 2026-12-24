@@ -1,0 +1,95 @@
+from datetime import timedelta
+from unittest.mock import patch
+from uuid import uuid4
+
+from django.test import TestCase
+from django.utils import timezone
+
+from Friendship.models import Friendship
+from Space.models import Space
+from User.models import User, ListeningPresence
+from utils.auth import get_login_token
+
+
+class ActivityPresenceTests(TestCase):
+    def setUp(self):
+        space = Space.objects.create(name='Space', slug='presence-test', email='space@example.test')
+        self.user = User.create(space, 'Host', verified=True)
+        self.friend = User.create(space, 'Friend', verified=True)
+        self.other = User.create(space, 'Other', verified=True)
+        Friendship.ensure_locked_friendship(self.user, self.friend)
+        self.headers = self.auth(self.user)
+        self.path = f'/users/{self.user.pk}/presence/activities'
+        self.player = str(uuid4())
+        self.track = dict(provider='netease_music', title='Test', artists=['Artist'], song_id='123',
+                          canonical_url='https://example.test/bad', audio_url='private')
+
+    def auth(self, user):
+        return {'HTTP_AUTHORIZATION': 'Bearer ' + get_login_token(user)['auth']}
+
+    def share(self, track, player=None):
+        return self.client.post('/users/me/presence/music', dict(playback_id=player or self.player, track=track),
+                                content_type='application/json', **self.headers)
+
+    def read(self, user=None):
+        response = self.client.get(self.path, **self.auth(user or self.friend))
+        self.assertIn('no-store', response['Cache-Control'])
+        return response.json()['body']
+
+    def save(self, **changes):
+        return self.client.post('/users/me/interface-preferences', dict(patch=changes),
+                                content_type='application/json', **self.headers)
+
+    @patch('User.activity_presence.playing_game', return_value=dict(key='uno', title='UNO', title_en='UNO'))
+    def test_visibility_is_independent_and_only_for_friends(self, game):
+        self.assertEqual(self.share(self.track).status_code, 200)
+        self.save(presence_mode='busy')
+        self.assertEqual(self.read(), dict(game=game.return_value, music=dict(
+            provider='netease_music', title='Test', artists=['Artist'], url='https://music.163.com/#/song?id=123')))
+        self.assertEqual(self.read(self.other), {})
+        self.assertNotIn('music', self.user.json_friend(self.other))
+        self.assertEqual(self.save(show_game_status=False).status_code, 200)
+        self.assertEqual(set(self.read()), {'music'})
+        self.save(show_game_status=True, show_music_status=False)
+        self.share(self.track)
+        self.assertEqual(set(self.read()), {'game'})
+        self.assertFalse(ListeningPresence.objects.exists())
+        self.save(presence_mode='invisible', show_music_status=True)
+        self.share(self.track)
+        self.assertEqual(self.read(), {})
+        self.assertFalse(ListeningPresence.objects.exists())
+        self.save(presence_mode='online')
+        User.objects.filter(pk=self.user.pk).update(last_heartbeat=timezone.now()-timedelta(hours=1))
+        self.assertEqual(self.read(), {})
+
+    def test_stop_is_device_scoped_and_stale_tracks_expire(self):
+        self.share(self.track)
+        self.share(None, str(uuid4()))
+        self.assertIn('music', self.read())
+        self.share(None)
+        self.assertNotIn('music', self.read())
+        self.share(self.track)
+        with patch('django.utils.timezone.now', return_value=timezone.now()+timedelta(seconds=51)):
+            self.assertNotIn('music', self.read())
+
+    def test_rejects_invalid_changes_and_untrusted_links(self):
+        self.assertEqual(self.save(show_game_status='false').status_code, 400)
+        self.assertEqual(self.share(dict(self.track, provider='pocklo_music')).status_code, 400)
+        self.assertEqual(self.share(dict(self.track, song_id='javascript:alert')).status_code, 400)
+        self.assertFalse(ListeningPresence.objects.exists())
+
+    def test_binding_is_in_private_snapshot(self):
+        with patch('User.interface_preferences.chronelle_bound', return_value=True):
+            self.assertTrue(self.client.get('/users/me/interface-preferences', **self.headers).json()['body']['chronelle_bound'])
+        self.assertNotIn('chronelle_bound', self.user.json_friend(self.friend))
+
+    def test_same_public_song_only_no_direct_download_or_account_leak(self):
+        token = str(uuid4())
+        public = f'https://pocklo.jyonn.space/share/{token}'
+        self.assertEqual(self.share(dict(self.track, provider='pocklo_music', canonical_url=public)).status_code, 200)
+        self.assertEqual(self.read()['music']['url'], public)
+        self.assertNotIn('private', str(self.read()))
+        elsewhere = Space.objects.create(name='Away', slug='presence-away', email='away@example.test')
+        self.assertEqual(self.read(User.create(elsewhere, 'Away', verified=True)), {})
+        Friendship.objects.filter(space=self.user.space).delete()
+        self.assertEqual(self.read(), {})

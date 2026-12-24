@@ -7,7 +7,7 @@ from django.http import JsonResponse
 from django.utils import timezone
 from django.views import View
 
-from User.models import User
+from User.models import ListeningPresence, User
 from User.presence import (
     INVISIBLE_LIMIT, automatic_busy_until, chronelle_bound, effective_presence_mode, invisible_quota, invisible_starts,
 )
@@ -38,7 +38,7 @@ def normalize_liquid_glass_material(values):
 def valid_setting(key, value):
     if key in CHOICES:
         return isinstance(value, str) and value in CHOICES[key]
-    if key in ('christmas_background_override', 'share_home_weather'):
+    if key in ('christmas_background_override', 'share_home_weather', 'show_game_status', 'show_music_status'):
         return isinstance(value, bool)
     if key == 'offline_display_seen':
         return value is True
@@ -71,6 +71,7 @@ def snapshot(user, now=None):
         'revision': revision,
         'invisible': invisible_quota(saved, now),
         'automatic_busy_until': automatic_busy_until(saved, now),
+        'chronelle_bound': chronelle_bound(user),
     }
 
 
@@ -131,4 +132,6 @@ class InterfacePreferencesView(View):
                 updated['revision'] = saved.get('revision', 0) + 1
                 user.interface_preferences = updated
                 user.save(update_fields=['interface_preferences'])
+                if updated.get('show_music_status') is False or updated.get('presence_mode') == 'invisible':
+                    ListeningPresence.objects.filter(user=user).delete()
             return snapshot(user, now)
