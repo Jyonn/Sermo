@@ -135,6 +135,24 @@ class ActivityPresenceTests(TestCase):
                     page.replace('/song', '/audio.mp3'), 'https://[broken', 'blob:abc', {}):
             self.assertNotIn('share_url', track_summary(dict(self.track, share_url=bad)))
 
+    def test_presence_uses_existing_link_preview_metadata_only(self):
+        from Message.models import LinkPreview, LinkPreviewStatusChoice
+        url = 'https://y.music.163.com/m/song?id=123'
+        cover = 'https://p2.music.126.net/abc==/art.jpg'
+        LinkPreview.objects.create(url=url, url_hash=LinkPreview.hash_url(url),
+            status=LinkPreviewStatusChoice.READY, fetched_at=timezone.now(),
+            provider_data=dict(provider='netease_music', song_id=123, title='Card', artists=['Singer'],
+                               cover_url=cover, album='Album', duration_ms=90000,
+                               lyrics={'original': 'private'}, audio_url='private'))
+        with patch.object(LinkPreview, 'fetch_async') as fetch:
+            self.share(self.track)
+            self.assertEqual(self.read()['music'], dict(
+                provider='netease_music', title='Card', artists=['Singer'], cover_url=cover,
+                album='Album', duration_ms=90000, url='https://music.163.com/#/song?id=123'))
+            self.assertEqual(self.read(self.other), {})
+            self.assertEqual(track_summary(dict(self.track, song_id=456))['title'], 'Test')
+            fetch.assert_not_called()
+
     def test_opaque_music_link_must_match_an_existing_card(self):
         from Message.models import LinkPreview, LinkPreviewStatusChoice
         link = 'https://163cn.tv/AbC123'

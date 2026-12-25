@@ -88,6 +88,27 @@ def public_share_page(provider, song, value):
             return short
 
 
+def cached_song_fields(summary, song):
+    """Read the existing share card once per report, never per viewing friend."""
+    from Message.models import LinkPreview, LinkPreviewStatusChoice
+
+    pages = {summary['url']}
+    if summary.get('share_url'):
+        pages.add(summary['share_url'])
+    # LinkPreview.normalize_public_url stores NetEase pages under the mobile URL.
+    if summary['provider'] == 'netease_music':
+        pages.add(f'https://y.music.163.com/m/song?id={song}')
+    fields = ('song_id', 'title', 'artists', 'cover_url', 'album', 'duration_ms')
+    rows = LinkPreview.objects.filter(
+        url_hash__in=[LinkPreview.hash_url(page) for page in pages],
+        status=LinkPreviewStatusChoice.READY, provider_data__provider=summary['provider'],
+    ).order_by('-fetched_at').values_list(*(f'provider_data__{key}' for key in fields))
+    for row in rows:
+        if str(row[0]) == song:
+            return dict(zip(fields, row))
+    return {}
+
+
 def track_summary(track):
     # Never relay unchecked URLs, lyrics, signed covers or library credentials.
     if not isinstance(track, dict):
@@ -126,7 +147,17 @@ def track_summary(track):
         if page and page != url:
             # Older clients still use the canonical URL as their track identifier.
             summary['share_url'] = page
-        cover = track.get('cover_url')
+        cached = cached_song_fields(summary, song)
+        title, artists = cached.get('title'), cached.get('artists')
+        if isinstance(title, str) and title.strip():
+            summary['title'] = title.strip()[:255]
+        if isinstance(artists, list) and artists and all(isinstance(a, str) for a in artists):
+            summary['artists'] = [a[:100] for a in artists[:8]]
+        if isinstance(cached.get('album'), str) and cached['album']:
+            summary['album'] = cached['album'][:255]
+        if isinstance(cached.get('duration_ms'), int) and cached['duration_ms'] > 0:
+            summary['duration_ms'] = cached['duration_ms']
+        cover = track.get('cover_url') or cached.get('cover_url')
         if (isinstance(cover, str) and len(cover) <= 1024 and
                 # NetEase uses padded Base64 path segments ending in '=' or '=='.
                 re.fullmatch(r'https://' + COVER_HOSTS[provider] + r'/[a-zA-Z0-9._/~%+=-]+', cover)):
