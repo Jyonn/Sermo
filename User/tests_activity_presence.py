@@ -123,6 +123,40 @@ class ActivityPresenceTests(TestCase):
         self.save(show_music_status=False)
         self.assertIsNone(poll())
 
+    def test_original_music_page_visible_to_friends_without_listener_parameters(self):
+        page = 'https://y.music.163.com/m/song?id=123'
+        self.share(dict(self.track, share_url=page + '&userid=45&token=secret#private'))
+        public = self.read()['music']
+        self.assertEqual(public['share_url'], page)
+        self.assertEqual(public['url'], 'https://music.163.com/#/song?id=123')
+        self.assertNotIn('audio_url', public)
+        self.assertEqual(self.read(self.other), {})
+        for bad in (page+'4', page+'&id=456', page.replace('163.com', '163.com@bad.test'),
+                    page.replace('/song', '/audio.mp3'), 'https://[broken', 'blob:abc', {}):
+            self.assertNotIn('share_url', track_summary(dict(self.track, share_url=bad)))
+
+    def test_opaque_music_link_must_match_an_existing_card(self):
+        from Message.models import LinkPreview, LinkPreviewStatusChoice
+        link = 'https://163cn.tv/AbC123'
+        track = dict(self.track, share_url=link)
+        self.assertNotIn('share_url', track_summary(track))
+        LinkPreview.objects.create(url='https://music.163.com/#/song?id=123',
+            url_hash=LinkPreview.hash_url(link), status=LinkPreviewStatusChoice.READY,
+            provider_data={'provider': 'netease_music', 'song_id': 123})
+        self.assertEqual(track_summary(track)['share_url'], link)
+        self.assertNotIn('share_url', track_summary(dict(track, song_id=456)))
+
+    def test_other_music_pages_keep_only_song_identifiers(self):
+        for provider, page in (
+            ('apple_music', 'https://music.apple.com/cn/album/title/456?i=123'),
+            ('qq_music', 'https://i.y.qq.com/n2/m/share/details/song.html?songmid=123'),
+            ('kuwo_music', 'https://m.kuwo.cn/yinyue/123'),
+            ('qishui_music', 'https://qishui.douyin.com/qishui/share/track?track_id=123'),
+        ):
+            track = dict(self.track, provider=provider, share_url=page)
+            self.assertEqual(track_summary(track)['share_url'], page)
+            self.assertNotIn('share_url', track_summary(dict(track, song_id=456)))
+
     def test_public_frienden_audio_comes_from_catalog_only(self):
         song = dict(self.track, provider='frienden_music', song_id='letter-2026-v5',
                     audio_url='https://example.test/private?token=secret')

@@ -2,7 +2,7 @@
 import json
 import re
 from datetime import timedelta
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 from django.db import transaction
@@ -41,8 +41,55 @@ COVER_HOSTS = {
 }
 
 
+def public_share_page(provider, song, value):
+    """Keep the original song page, excluding tracking, redirects and listener credentials."""
+    if not isinstance(value, str) or len(value) > 2048 or not value.startswith('https://'):
+        return
+    try:
+        page = urlsplit(value)
+    except ValueError:
+        return
+    host, path = page.netloc.lower(), page.path
+    query = parse_qs(page.query)
+    base = f'https://{host}{path}'
+    if provider == 'netease_music' and host in ('y.music.163.com', 'music.163.com'):
+        if re.fullmatch(r'/(?:m/)?song/?', path) and song.isdecimal() and query.get('id') == [song]:
+            return f'{base}?id={song}'
+    elif provider == 'qq_music' and host in ('y.qq.com', 'i.y.qq.com', 'c.y.qq.com'):
+        if path in (f'/n/ryqq/songDetail/{song}', f'/n/yqq/song/{song}.html'):
+            return base
+        if path == '/n2/m/share/details/song.html' and query.get('songmid') == [song]:
+            return f'{base}?songmid={song}'
+    elif provider == 'kuwo_music' and host in ('kuwo.cn', 'www.kuwo.cn', 'm.kuwo.cn'):
+        if song.isdecimal() and path in (f'/play_detail/{song}', f'/yinyue/{song}'):
+            return base
+    elif provider == 'qishui_music' and host in ('music.douyin.com', 'qishui.douyin.com'):
+        if path == '/qishui/share/track' and query.get('track_id') == [song]:
+            return f'{base}?track_id={song}'
+    elif provider == 'apple_music' and host == 'music.apple.com':
+        if re.fullmatch(r'/[a-z]{2}/album/(?:[\w%.-]+/)?\d+/?', path) and query.get('i') == [song]:
+            return f'{base}?i={song}'
+        if re.fullmatch(r'/[a-z]{2}/song/(?:[\w%.-]+/)?' + re.escape(song) + r'/?', path):
+            return base
+    elif provider == 'kugou_music' and host in ('www.kugou.com', 'm.kugou.com', 'kugou.com'):
+        if path in ('/song/', '/song', '/share/song.html') and query.get('hash') == [song]:
+            return f'{base}?hash={song}'
+    # Opaque short links are usable only when the existing card confirms the track.
+    # Never resolve a URL or fetch a new preview on a presence heartbeat.
+    if ((provider == 'netease_music' and host == '163cn.tv' and re.fullmatch(r'/[\w-]{1,64}', path))
+            or (provider == 'qq_music' and host in ('c6.y.qq.com', 'i.y.qq.com')
+                and re.fullmatch(r'/base/fcgi-bin/u', path) and re.fullmatch(r'__=[\w-]{1,64}', page.query))):
+        from Message.models import LinkPreview, LinkPreviewStatusChoice
+        short = base if provider == 'netease_music' else f'{base}?{page.query}'
+        stored_id = LinkPreview.objects.filter(
+            url_hash=LinkPreview.hash_url(short), status=LinkPreviewStatusChoice.READY,
+            provider_data__provider=provider).values_list('provider_data__song_id', flat=True).first()
+        if stored_id is not None and str(stored_id) == song:
+            return short
+
+
 def track_summary(track):
-    # Never relay client-supplied URLs, lyrics, signed covers or library credentials.
+    # Never relay unchecked URLs, lyrics, signed covers or library credentials.
     if not isinstance(track, dict):
         raise ValueError()
     provider = track.get('provider')
@@ -75,6 +122,10 @@ def track_summary(track):
         if re.fullmatch(r'[\da-fA-F]{8}(?:-[\da-fA-F]{4}){3}-[\da-fA-F]{12}', song):
             summary['song_id'] = song
     else:
+        page = public_share_page(provider, song, track.get('share_url'))
+        if page and page != url:
+            # Older clients still use the canonical URL as their track identifier.
+            summary['share_url'] = page
         cover = track.get('cover_url')
         if (isinstance(cover, str) and len(cover) <= 1024 and
                 # NetEase uses padded Base64 path segments ending in '=' or '=='.
