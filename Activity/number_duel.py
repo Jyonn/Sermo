@@ -47,6 +47,22 @@ def feedback(secret, guess):
     return exact, 0
 
 
+def bot_guess(history):
+    # Only use previously revealed feedback, never the opponent's secret.
+    start = secrets.randbelow(10000)
+    for step in range(10000):
+        value = f'{(start + step) % 10000:04d}'
+        if all(feedback(value, row['value'])[0] == row['exact'] for row in history):
+            return value
+    raise ValueError('Inconsistent duel history')
+
+
+def outcome(duel, user):
+    if duel.practice_reason == 'bot' and (duel.reason == 'forfeit' or duel.room_state.get('bot_won')):
+        return 'loss'
+    return 'draw' if not duel.winner_id else 'win' if duel.winner_id == user.id else 'loss'
+
+
 def cipher():
     return Fernet(base64.urlsafe_b64encode(hashlib.sha256((settings.SECRET_KEY + ':number-duel:v1').encode()).digest()))
 
@@ -164,15 +180,26 @@ class NumberDuelService:
     @classmethod
     def advance(cls, duel, timed_out=False):
         guesses = list(duel.guesses.filter(round=duel.round).select_related('user'))
-        if len(guesses) < 2 and not timed_out:
+        practice = duel.practice_reason == 'bot'
+        if len(guesses) < (1 if practice else 2) and not timed_out:
             return
         solved = [row for row in guesses if row.exact == 4]
+        if practice:
+            history = duel.room_state.setdefault('bot_guesses', [])
+            value = bot_guess(history)
+            exact, misplaced = feedback(cls.read_secret(duel.host_secret), value)
+            history.append(dict(round=duel.round, mine=False, value=value, exact=exact, misplaced=misplaced))
+            duel.room_state['bot_won'] = exact == 4 and not solved
+            duel.save(update_fields=['room_state'])
+            if exact == 4:
+                cls.finish(duel)
+                return
         if solved or duel.round == cls.MAX_ROUNDS:
             cls.finish(duel, solved[0].user if len(solved) == 1 else None)
             return
         if timed_out and duel.round >= 3:
             active_ids = set(duel.guesses.filter(round__gte=duel.round - 2).values_list('user_id', flat=True))
-            if len(active_ids) < 2:
+            if len(active_ids) < (1 if practice else 2):
                 cls.finish(duel, reason='inactive')
                 return
         duel.round += 1
@@ -197,7 +224,7 @@ class NumberDuelService:
                     cls.advance(duel, timed_out=True)
                 else:
                     cls.finish(duel, reason='timeout')
-            if duel.status == 'playing':
+            if duel.status == 'playing' and duel.guest_id:
                 absent = [uid for uid in (duel.host_id, duel.guest_id) if room_lifecycle.expired(duel, uid, now)]
                 if len(absent) == 1 and not duel.guesses.filter(round=duel.round, user_id=absent[0]).exists():
                     # Select independently of the hidden digits. Reveal feedback only at settlement.
@@ -241,6 +268,9 @@ class NumberDuelService:
             revealed = mine or row.round < duel.round or done
             guesses.append(dict(round=row.round, mine=mine, value=row.value if revealed else None,
                                 exact=row.exact if revealed else None, misplaced=0 if revealed else None))
+        if duel.practice_reason == 'bot':
+            guesses.extend(duel.room_state.get('bot_guesses', []))
+            guesses.sort(key=lambda row: row['round'])
         reward = duel.rewards.filter(user=user).first() if done else None
         return dict(id=str(duel.id), code=duel.code, status=duel.status, round=duel.round,
                     stake=duel.stake, funded=duel.funded, practice_reason=duel.practice_reason,
@@ -254,10 +284,11 @@ class NumberDuelService:
                     opponent_offline=bool(not done and other and room_lifecycle.offline(duel, other.pk, now)),
                     opponent_trustee=bool(duel.status == 'playing' and other and room_lifecycle.expired(duel, other.pk, now)),
                     quick_voice=visible_voice(duel, room_members, user.pk, timezone.now()),
-                    opponent=dict(user_id=other.id, name=other.name, other_space=other.space_id != user.space_id, **other.dictify('avatar_uri', 'avatar_cache_key')) if other else None,
+                    opponent=dict(user_id=other.id, name=other.name, other_space=other.space_id != user.space_id, **other.dictify('avatar_uri', 'avatar_cache_key')) if other else
+                    dict(user_id=-1, name='Bot', bot=True, avatar_uri=None) if duel.practice_reason == 'bot' else None,
                     own_secret=cls.read_secret(own_secret), opponent_locked=bool(other_secret),
                     opponent_secret=cls.read_secret(other_secret) if done else None,
-                    guesses=guesses, outcome=('draw' if not duel.winner_id else 'win' if duel.winner_id == user.id else 'loss') if done else None,
+                    guesses=guesses, outcome=outcome(duel, user) if done else None,
                     reason=duel.reason, points=reward.points if reward else 0,
                     reward_reason=reward.reason if reward else duel.reason)
 
@@ -306,7 +337,7 @@ class NumberDuelService:
                     history=[dict(id=str(row.id), code=row.code, opponent=(row.guest.name if row.guest else '') if row.host_id == user.id else row.host.name,
                                   other_space=(row.guest.space_id != user.space_id if row.host_id == user.pk and row.guest
                                                else row.host.space_id != user.space_id if row.host_id != user.pk else False),
-                                  outcome='draw' if not row.winner_id else 'win' if row.winner_id == user.id else 'loss', reason=row.reason,
+                                  bot=row.practice_reason == 'bot', outcome=outcome(row, user), reason=row.reason,
                                   finished_at=row.finished_at.timestamp()) for row in history],
                     leaders=[dict(user_id=row['user_id'], name=row['user__name'], points=row['points']) for row in leaders])
 
@@ -383,7 +414,14 @@ class NumberDuelService:
         cls.expire(duel)
         if duel.status == 'finished':
             return cls.serialize(duel, user)
-        if action == 'leave':
+        if action == 'add_bot':
+            if duel.status != 'waiting' or duel.guest_id or user.id != duel.host_id:
+                raise DuelErrors.CLOSED
+            duel.practice_reason = 'bot'
+            duel.guest_secret = cipher().encrypt(f'{secrets.randbelow(10000):04d}'.encode()).decode()
+            duel.status, duel.deadline = 'secrets', cls.deadline(duel.run, 60)
+            duel.save(update_fields=['practice_reason', 'guest_secret', 'status', 'deadline'])
+        elif action == 'leave':
             cls.finish(duel, (duel.guest if duel.host_id == user.id else duel.host), 'forfeit')
         elif action == 'tier':
             value = data.get('stake')

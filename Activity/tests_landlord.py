@@ -31,6 +31,9 @@ def cards(*ranks):
 
 
 class LandlordRulesTests(SimpleTestCase):
+    def test_auto_lead_without_threes_cannot_pass(self):
+        self.assertEqual(hint([24, 12, 40, 52], []), [12])
+
     def test_deck_supports_four_players_using_two_decks(self):
         hands, bottom = deal(players=4, cards_per_player=27, decks=2)
         self.assertEqual([len(hand) for hand in hands], [27] * 4)

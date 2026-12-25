@@ -13,7 +13,7 @@ from Activity.landlord_rules import beats, classify, hint
 from Activity import room_lifecycle as rooms_policy
 from Activity.models import LandlordRoundResult, LandlordSeat, LandlordTable
 from Activity.quick_voice import visible_voice
-from Activity.table_activity import ROOM_WAIT, activity_payload, activity_run, eligible, forfeit_scores, new_room, joinable_tables, public_user, room_code, same_player, waiting_tables
+from Activity.table_activity import ROOM_WAIT, activity_payload, activity_run, eligible, forfeit_scores, new_room, joinable_tables, room_code, same_player, waiting_tables
 
 
 @Error.register
@@ -55,9 +55,12 @@ class LandlordService:
 
     @staticmethod
     def _seats(table):
-        return {seat.position: seat for seat in table.seats.select_related('user').order_by('position')}
+        return rooms_policy.load_seats(table)
 
-    _public_user = staticmethod(public_user)
+    @staticmethod
+    def _save_seats(table, seats, fields):
+        LandlordSeat.objects.bulk_update(rooms_policy.humans(seats), fields)
+        rooms_policy.store_bots(table, seats)
 
     @classmethod
     def _table_payload(cls, table, seats, user, now):
@@ -69,13 +72,13 @@ class LandlordService:
         return dict(
             code=table.code, status=table.status, version=table.version, your_seat=own.position,
             host=table.host_position, round=table.round_number,
-            mode=table.mode,
+            mode=table.mode, practice=bool((table.room_state or {}).get('practice_round')),
             turn=table.turn, landlord=table.landlord, winner=table.winner, hand=own.hand,
             forfeited_position=table.forfeited_position, last_cards=table.last_cards,
             swap=rooms_policy.swap_info(table, seats, now),
             ready_count=len(seats), seats=[
-                dict(position=position, member=cls._public_user(seat.user, user), remaining=len(seat.hand), won=seat.won,
-                     offline=rooms_policy.offline(table, seat.user_id, now),
+                dict(position=position, member=rooms_policy.member(seat, user), remaining=len(seat.hand), won=seat.won,
+                     offline=seat.user_id > 0 and rooms_policy.offline(table, seat.user_id, now),
                      doubled=seat.doubled, trustee=seat.trustee, score=seat.score, ready=seat.ready)
                 for position, seat in seats.items()
             ],
@@ -83,7 +86,7 @@ class LandlordService:
             bids=table.bids, moves=table.moves, last_player=table.last_player,
             deadline=table.deadline.timestamp() if table.deadline else None,
             server_now=now.timestamp(),
-            quick_voice=visible_voice(table, [seat.user_id for seat in seats.values() if cls.eligible(seat.user)], user.pk, now),
+            quick_voice=visible_voice(table, [seat.user_id for seat in rooms_policy.humans(seats) if cls.eligible(seat.user)], user.pk, now),
             can_start=table.status == cls.STATUS.FINISHED and own.position == table.host_position
             and len(seats) == 3 and all(seat.ready for seat in seats.values()),
             base=best_bid, multiplier=table.multiplier, spring=table.spring,
@@ -125,12 +128,14 @@ class LandlordService:
         hands, bottom = distribute(deck, 3, 17)
         for position, seat in seats.items():
             seat.hand = hands[position]
-            seat.ready = seat.won = False
-            seat.doubled = None
+            bot = isinstance(seat, rooms_policy.BotSeat)
+            seat.ready, seat.won = bot, False
+            seat.doubled = False if bot else None
             seat.score = seat.plays = 0
             if rematch:
-                seat.trustee = False
-        LandlordSeat.objects.bulk_update(seats.values(), ['hand', 'ready', 'won', 'doubled', 'score', 'plays', 'trustee'])
+                seat.trustee = bot
+        table.room_state = {**(table.room_state or {}), 'practice_round': any(s.user_id < 0 for s in seats.values())}
+        cls._save_seats(table, seats, ['hand', 'ready', 'won', 'doubled', 'score', 'plays', 'trustee'])
         if rematch:
             table.round_number += 1
         table.status = cls.STATUS.BIDDING
@@ -159,7 +164,10 @@ class LandlordService:
             table.landlord = table.bids.index(best)
             landlord = seats[table.landlord]
             landlord.hand = sorted([*landlord.hand, *table.bottom_cards], key=card_rank)
-            landlord.save(update_fields=['hand'])
+            if isinstance(landlord, rooms_policy.BotSeat):
+                rooms_policy.store_bots(table, seats)
+            else:
+                landlord.save(update_fields=['hand'])
             table.status, table.turn = cls.STATUS.DOUBLING, None
             table.deadline = now + cls.DOUBLE_TIME
         else:
@@ -196,7 +204,9 @@ class LandlordService:
 
     @staticmethod
     def _record_result(table, seats, now):
-        LandlordSeat.objects.bulk_update(seats.values(), ['won', 'score'])
+        LandlordService._save_seats(table, seats, ['won', 'score'])
+        if (table.room_state or {}).get('practice_round') or any(s.user_id < 0 for s in seats.values()):
+            return
         LandlordRoundResult.objects.bulk_create([
             LandlordRoundResult(table=table, user_id=seat.user_id, round_number=table.round_number,
                                 score=seat.score, won=seat.won, finished_at=now)
@@ -229,7 +239,10 @@ class LandlordService:
                 table.deck_order = [card for card in table.deck_order if card not in chosen] + cards
             seat.hand = [card for card in seat.hand if card not in chosen]
             seat.plays += 1
-            seat.save(update_fields=['hand', 'plays'])
+            if isinstance(seat, rooms_policy.BotSeat):
+                rooms_policy.store_bots(table, seats)
+            else:
+                seat.save(update_fields=['hand', 'plays'])
             if cls._bomb(cards):
                 table.multiplier *= 2
             table.last_cards, table.last_player = cards, seat.position
@@ -258,7 +271,7 @@ class LandlordService:
             if table.updated_at <= now - cls.WAIT_LIMIT:
                 cls._abandon(table, now)
             return
-        if len(seats) != 3 or any(not cls.eligible(seat.user) for seat in seats.values()) or table.updated_at <= now - cls.IDLE_LIMIT:
+        if len(seats) != 3 or any(not cls.eligible(seat.user) for seat in rooms_policy.humans(seats)) or table.updated_at <= now - cls.IDLE_LIMIT:
             cls._abandon(table, now)
         elif table.deadline and table.deadline <= now:
             if table.status == cls.STATUS.DOUBLING:
@@ -272,7 +285,14 @@ class LandlordService:
                 seat.trustee = True
                 seat.save(update_fields=['trustee'])
             if table.status == cls.STATUS.BIDDING:
-                cls._bid(table, seats, 0, now)
+                bid = 0
+                if isinstance(seat, rooms_policy.BotSeat):
+                    # Open at one so a practice table cannot loop through all-pass deals.
+                    strength = sum(card_rank(card) >= 12 for card in seat.hand)
+                    offer = 3 if strength >= 4 else 2 if strength >= 3 else 1
+                    if offer > max((b or 0 for b in table.bids), default=0):
+                        bid = offer
+                cls._bid(table, seats, bid, now)
                 return
             teammate_leads = table.last_player is not None and table.landlord not in (seat.position, table.last_player)
             cards = automatic_play(seat.hand, table.last_cards, hint, teammate_leads=teammate_leads, save=cls._bomb)
@@ -342,23 +362,22 @@ class LandlordService:
                 raise LandlordErrors.TABLE
             seats = cls._seats(table)
             rooms_policy.sync_seats(table, seats, now)
-            for position in [index for index, seat in seats.items() if not cls.eligible(seat.user)]:
+            for position in [s.position for s in rooms_policy.humans(seats) if not cls.eligible(s.user)]:
                 seats.pop(position).delete()
-            if (code and not seats) or len(seats) >= 3:
+            if (code and not rooms_policy.humans(seats)) or len(seats) >= 3:
                 raise LandlordErrors.TABLE
-            if any(same_player(user, seat.user) for seat in seats.values()):
+            if any(same_player(user, seat.user) for seat in rooms_policy.humans(seats)):
                 raise LandlordErrors.IDENTITY
             position = min(set(range(3)) - set(seats))
             seats[position] = LandlordSeat.objects.create(table=table, user=user, position=position)
             rooms_policy.heartbeat(table, user.pk, now)
-            if table.host_position not in seats:
-                table.host_position = min(seats)
+            rooms_policy.assign_host(table, seats)
             if len(seats) == 3 and table.status == cls.STATUS.WAITING:
                 cls._deal(table, seats, secrets.randbelow(3), now)
             else:
                 cls._touch(table)
             return dict(table=cls._table_payload(table, seats, user, now))
-        if action not in ('bid', 'double', 'trustee', 'play', 'pass', 'leave', 'ready', 'start', 'mode', 'seat', 'swap'):
+        if action not in ('bid', 'double', 'trustee', 'play', 'pass', 'leave', 'ready', 'start', 'mode', 'seat', 'swap', 'add_bot', 'remove_bot'):
             raise LandlordErrors.INVALID
         table = LandlordTable.objects.select_for_update().filter(run__campaign_id=run.campaign_id, seats__user=user, code=cls._code(data.get('code'))).first()
         if table is None:
@@ -373,9 +392,12 @@ class LandlordService:
                 or (action == 'leave' and data.get('round', table.round_number) != table.round_number)
                 or (action not in ('double', 'trustee', 'ready', 'leave') and table.version != data['version'])):
             return dict(table=cls._table_payload(table, seats, user, now), changed=True)
-        if action in ('seat', 'swap'):
+        if action in ('seat', 'swap', 'add_bot', 'remove_bot'):
             rooms_policy.change_seat(table, seats, own, data, 3, now, LandlordErrors.INVALID)
-            cls._touch(table)
+            if action == 'add_bot' and len(seats) == 3 and table.status == cls.STATUS.WAITING:
+                cls._deal(table, seats, secrets.randbelow(3), now)
+            else:
+                cls._touch(table)
             return dict(table=cls._table_payload(table, seats, user, now))
         if action == 'mode':
             value = data.get('value')
@@ -399,7 +421,7 @@ class LandlordService:
                     cls._touch(table)
             else:
                 if own.position != table.host_position or len(seats) != 3 or not all(
-                        seat.ready and cls.eligible(seat.user) for seat in seats.values()):
+                        seat.ready and cls.eligible(seat.user) for seat in rooms_policy.humans(seats)):
                     raise LandlordErrors.INVALID
                 cls._deal(table, seats, next_position(table.first_bidder, 3), now, rematch=True)
             return dict(table=cls._table_payload(table, seats, user, now))
@@ -431,11 +453,9 @@ class LandlordService:
                 cls._forfeit(table, seats, own.position, now)
             rooms_policy.depart(table, own)
             seats.pop(own.position)
-            if not seats:
+            if not rooms_policy.assign_host(table, seats):
                 cls._abandon(table, now)
             else:
-                if table.host_position == own.position:
-                    table.host_position = min(seats)
                 cls._touch(table)
             return dict(table=None)
         if table.turn != own.position or own.trustee:

@@ -1,4 +1,5 @@
 """Shared room policies. Mutations run inside the room's row lock."""
+from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 
 from django.core.cache import cache
@@ -6,13 +7,67 @@ from django.db import connection
 from django.db.models import Q
 
 from Activity.models import FourPlayerTable, LandlordTable, NumberDuel
-from Activity.table_activity import BETWEEN_ROUNDS, ROOM_WAIT
+from Activity.table_activity import BETWEEN_ROUNDS, ROOM_WAIT, public_user
 
 # Visible rooms and docked rooms poll every 1–3 seconds. Allow several misses.
 OFFLINE = 10
 GRACE = 30
 PLAYING = ('playing', 'bidding', 'doubling')
 IDLE = timedelta(minutes=15)
+
+
+@dataclass
+class BotSeat:
+    """Virtual seat persisted under the table lock, never a User or an ORM row."""
+    position: int
+    user_id: int
+    ready: bool = True
+    trustee: bool = True
+    # Dou Dizhu stores individual hands on seats rather than on the board.
+    hand: list = field(default_factory=list)
+    doubled: bool | None = None
+    won: bool = False
+    plays: int = 0
+    score: int = 0
+
+
+def member(seat, viewer):
+    if isinstance(seat, BotSeat):
+        return dict(user_id=seat.user_id, name=f'Bot {seat.position + 1}', avatar_uri=None,
+                    bot=True, other_space=False)
+    return public_user(seat.user, viewer)
+
+
+def humans(seats):
+    return [s for s in seats.values() if not isinstance(s, BotSeat)]
+
+
+def load_seats(table):
+    seats = {seat.position: seat for seat in table.seats.select_related('user').order_by('position')}
+    for data in (table.room_state or {}).get('bots', []):
+        bot = BotSeat(**data)
+        seats[bot.position] = bot
+    return dict(sorted(seats.items()))
+
+
+def store_bots(table, seats):
+    bots = [asdict(s) for s in seats.values() if isinstance(s, BotSeat)]
+    if bots:
+        table.room_state = {**(table.room_state or {}), 'bots': bots}
+    elif table.room_state:
+        table.room_state.pop('bots', None)
+
+
+def assign_host(table, seats):
+    positions = [s.position for s in humans(seats)]
+    if not positions:
+        if table.room_state:
+            table.room_state.pop('bots', None)
+        seats.clear()
+        return False
+    if table.host_position not in positions:
+        table.host_position = min(positions)
+    return True
 
 
 def age(room, uid, now):
@@ -50,7 +105,8 @@ def sync_seats(table, seats, now, viewer=None):
         table.save(update_fields=['room_state'])
     waiting = table.status in BETWEEN_ROUNDS
     changed = False
-    for pos, seat in list(seats.items()):
+    for seat in humans(seats):
+        pos = seat.position
         uid = seat.user_id
         if expired(table, uid, now):
             if waiting:
@@ -68,12 +124,10 @@ def sync_seats(table, seats, now, viewer=None):
         if viewer == uid:
             heartbeat(table, uid, now)
     if changed:
-        if not seats:
+        if not assign_host(table, seats):
             table.status = 'abandoned'
             if isinstance(table, LandlordTable):
                 table.finished_at = now
-        elif table.host_position not in seats:
-            table.host_position = min(seats)
         table.version += 1
         table.save()
 
@@ -106,12 +160,27 @@ def change_seat(table, seats, own, data, capacity, now, invalid):
     action, value = data['action'], data.get('value')
     pending = swap_info(table, seats, now)
     state = table.room_state
+    if action in ('add_bot', 'remove_bot'):
+        if type(value) is not int or not 0 <= value < capacity:
+            raise invalid
+        if action == 'add_bot':
+            if value in seats:
+                raise invalid
+            # Stable across position compaction and unique even after removal.
+            state['bot_seq'] = state.get('bot_seq', 0) + 1
+            seats[value] = BotSeat(position=value, user_id=-state['bot_seq'])
+        elif isinstance(seats.get(value), BotSeat):
+            del seats[value]
+        else:
+            raise invalid
+        store_bots(table, seats)
+        return
     if action == 'seat':
         if type(value) is not int or not 0 <= value < capacity or value == own.position:
             raise invalid
         other = seats.get(value)
         if other:
-            if pending or offline(table, other.user_id, now):
+            if isinstance(other, BotSeat) or pending or offline(table, other.user_id, now):
                 raise invalid
             state['swap'] = dict(source=own.position, target=value, source_id=own.pk, target_id=other.pk,
                                  until=now.timestamp() + 30, round=table.round_number)

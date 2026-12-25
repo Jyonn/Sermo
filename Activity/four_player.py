@@ -10,7 +10,7 @@ from Activity import holdem, hongzhong, mahjong, relay, shuangkou, room_lifecycl
 from Activity.card_game import FORCED_PASS_TIME
 from Activity.models import FourPlayerResult, FourPlayerSeat, FourPlayerTable
 from Activity.table_activity import (BETWEEN_ROUNDS, FOUR_PLAYER_MODES, ROOM_WAIT, activity_run, eligible,
-                                     forfeit_scores, new_room, joinable_tables, public_user, room_code, same_player, waiting_tables)
+                                     forfeit_scores, new_room, joinable_tables, room_code, same_player, waiting_tables)
 
 
 @Error.register
@@ -36,7 +36,7 @@ HAND_BREAK = timedelta(seconds=8)
 
 
 def _seats(table):
-    return {seat.position: seat for seat in table.seats.select_related('user').order_by('position')}
+    return rooms_policy.load_seats(table)
 
 
 def _touch(table):
@@ -67,7 +67,7 @@ def _capacity(key):
 def _can_start(key, seats):
     minimum = getattr(ENGINES[key], 'MIN_PLAYERS', 4)
     return minimum <= len(seats) <= _capacity(key) and all(
-        seat.ready and eligible(seat.user) for seat in seats.values())
+        seat.ready and eligible(seat.user) for seat in rooms_policy.humans(seats))
 
 
 def _in_round(board, seat):
@@ -128,12 +128,13 @@ def _snapshot(key, table, seats, user, now):
     return dict(code=table.code, status=table.status, mode=table.mode, version=table.version, round=table.round_number,
                 supported_modes=list(ENGINES[key].MODES),
                 host=table.host_position, your_seat=own.position, server_now=now.timestamp(),
-                quick_voice=visible_voice(table, [seat.user_id for seat in seats.values() if eligible(seat.user)], user.pk, now),
+                quick_voice=visible_voice(table, [seat.user_id for seat in rooms_policy.humans(seats) if eligible(seat.user)], user.pk, now),
                 deadline=table.deadline.timestamp() if table.deadline else None,
                 can_start=table.status in BETWEEN_ROUNDS and own.position == table.host_position and _can_start(key, seats),
                 swap=rooms_policy.swap_info(table, seats, now),
-                seats=[dict(position=seat.position, member=public_user(seat.user, user), ready=seat.ready, trustee=seat.trustee,
-                            offline=rooms_policy.offline(table, seat.user_id, now),
+                practice=any(uid < 0 for uid in board.get('players', [])),
+                seats=[dict(position=seat.position, member=rooms_policy.member(seat, user), ready=seat.ready, trustee=seat.trustee,
+                            offline=seat.user_id > 0 and rooms_policy.offline(table, seat.user_id, now),
                             remaining=len(board['hands'][seat.position]) if _in_round(board, seat) else 0,
                             score=(board.get('totals', board['scores']) if table.status == 'finished'
                                    else board['scores'])[seat.position] if _in_round(board, seat)
@@ -164,6 +165,11 @@ def _schedule(key, table, seats, now):
 
 def _resolve_move(key, table, seats, now, previous_decision=None):
     board = table.board
+    if key == 'mahjong' and (pending := board.get('pending')):
+        # Bots claim immediately without shortening the human response window.
+        for pos, options in pending['offers'].items():
+            if isinstance(seats[int(pos)], rooms_policy.BotSeat) and pos not in pending['votes']:
+                mahjong.vote(board, int(pos), 0 if options else -1, board['decision'])
     if board['scores'] is not None:
         if key == 'holdem':
             survivors = holdem.survivors(board)
@@ -173,6 +179,9 @@ def _resolve_move(key, table, seats, now, previous_decision=None):
                 return
             board.update(champion=survivors[0], winners=survivors)
         table.status, table.deadline = 'finished', None
+        if any(uid < 0 for uid in board['players']):
+            _touch(table)
+            return
         FourPlayerResult.objects.bulk_create([
             FourPlayerResult(table=table, user_id=user_id, round_number=table.round_number,
                              mode=table.mode, score=board.get('totals', board['scores'])[position],
@@ -201,7 +210,8 @@ def _tick(key, table, seats, now):
             table.board['withdrawn'] = sorted(missing.intersection(table.board['folded']))
         missing.difference_update(table.board['withdrawn'])
     if (table.updated_at <= now - IDLE or missing
-            or any(not eligible(seat.user) or not _in_round(table.board, seat) for seat in seats.values())):
+            or any(not eligible(s.user) for s in rooms_policy.humans(seats))
+            or any(not _in_round(table.board, seat) for seat in seats.values())):
         _close(table)
     elif table.deadline and table.deadline <= now:
         if key == 'holdem' and table.board['scores'] is not None:
@@ -218,6 +228,8 @@ def _tick(key, table, seats, now):
             seats[turn].save(update_fields=['trustee'])
         if key == 'shuangkou':
             shuangkou.automatic(table.board, table.mode)
+        elif key == 'holdem' and isinstance(seats[turn], rooms_policy.BotSeat):
+            holdem.bot_turn(table.board)
         else:
             ENGINES[key].automatic(table.board)
         _resolve_move(key, table, seats, now)
@@ -267,17 +279,16 @@ def _join(key, run, user, code, now):
         raise FourPlayerErrors.TABLE
     seats = _seats(table)
     rooms_policy.sync_seats(table, seats, now)
-    for position in [item for item, seat in seats.items() if not eligible(seat.user)]:
+    for position in [s.position for s in rooms_policy.humans(seats) if not eligible(s.user)]:
         seats.pop(position).delete()
-    if (code and not seats) or len(seats) >= _capacity(key):
+    if (code and not rooms_policy.humans(seats)) or len(seats) >= _capacity(key):
         raise FourPlayerErrors.TABLE
-    if any(same_player(user, seat.user) for seat in seats.values()):
+    if any(same_player(user, seat.user) for seat in rooms_policy.humans(seats)):
         raise FourPlayerErrors.IDENTITY
     position = min(set(range(_capacity(key))) - set(seats))
     seats[position] = FourPlayerSeat.objects.create(table=table, user=user, position=position)
     rooms_policy.heartbeat(table, user.pk, now)
-    if table.host_position not in seats:
-        table.host_position = min(seats)
+    rooms_policy.assign_host(table, seats)
     _touch(table)
     return table, seats
 
@@ -298,15 +309,18 @@ def _start(key, table, seats, now):
             if position != old:
                 seat = seats[position] = seats.pop(old)
                 seat.position = position
-                seat.save(update_fields=['position'])
+                if not isinstance(seat, rooms_policy.BotSeat):
+                    seat.save(update_fields=['position'])
+        rooms_policy.store_bots(table, seats)
     else:
         table.board = ENGINES[key].start(table.mode, dealer)
     table.board['players'] = [seats[position].user_id for position in range(len(seats))]
     table.status = 'playing'
     table.round_number += 1
-    for seat in seats.values():
+    players = rooms_policy.humans(seats)
+    for seat in players:
         seat.ready = seat.trustee = False
-    FourPlayerSeat.objects.bulk_update(seats.values(), ['ready', 'trustee'])
+    FourPlayerSeat.objects.bulk_update(players, ['ready', 'trustee'])
     _schedule(key, table, seats, now)
     _touch(table)
 
@@ -353,15 +367,13 @@ def act(key, user, data):
             _resolve_move(key, table, seats, now)
         rooms_policy.depart(table, own)
         seats.pop(position)
-        if not seats:
+        if not rooms_policy.assign_host(table, seats):
             _close(table)
         else:
-            if table.host_position == position:
-                table.host_position = min(seats)
             _touch(table)
         return dict(table=None)
     if table.status in BETWEEN_ROUNDS:
-        if action in ('seat', 'swap'):
+        if action in ('seat', 'swap', 'add_bot', 'remove_bot'):
             rooms_policy.change_seat(table, seats, own, data, _capacity(key), now, FourPlayerErrors.INVALID)
             _touch(table)
         elif action == 'ready' and type(value) is bool:

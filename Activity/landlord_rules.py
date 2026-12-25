@@ -85,7 +85,8 @@ def hint(hand, last_cards):
                 selection = next((cards for cards in _matching_cards(groups, kind, length) if (pattern := classify(cards)) and pattern.kind == kind), None)
                 if selection:
                     return selection
-        return groups[min(groups)][:1]
+        # Pattern probes may have created empty defaultdict entries below the hand.
+        return [min(hand, key=card_rank)]
     if not previous or previous.kind == 'rocket':
         return []
 

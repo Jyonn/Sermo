@@ -72,10 +72,13 @@ def waiting_tables(model, seats, run, viewer, now, capacity, *, include_mode=Fal
     for table in available:
         members = {seat.position: seat.user for seat in table.seats.all() if eligible(seat.user)
                    and not expired(table, seat.user_id, now)}
-        if not members or len(members) >= capacity or any(same_player(viewer, u) for u in members.values()):
+        bots = len((table.room_state or {}).get('bots', []))
+        if not members or len(members) + bots >= capacity or any(same_player(viewer, u) for u in members.values()):
             continue
         host = members.get(table.host_position, next(iter(members.values())))
-        summary = dict(code=table.code, host=public_user(host, viewer), count=len(members))
+        summary = dict(code=table.code, host=public_user(host, viewer), count=len(members) + bots)
+        if bots:
+            summary['bots'] = bots
         if include_mode:
             summary['mode'] = table.mode
         rooms.append(summary)

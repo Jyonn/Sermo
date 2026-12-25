@@ -7,7 +7,8 @@ from Activity import four_player
 from Activity.landlord import LandlordService, LandlordErrors
 from Activity.four_player import FourPlayerErrors
 from Activity.number_duel import DuelErrors
-from Activity.models import ActivityCampaign, SpaceActivity, LandlordTable, LandlordRoundResult
+from Activity.models import (ActivityCampaign, SpaceActivity, LandlordTable, LandlordRoundResult,
+                             FourPlayerTable, FourPlayerResult, NumberDuelReward)
 from Activity.number_duel import NumberDuelService
 from Activity.quick_voice import GAME_PHRASES, QuickVoiceErrors, send_voice
 from Activity.table_activity import TABLE_MODES
@@ -30,6 +31,84 @@ class CrossSpaceGamesTests(TestCase):
             })
             self.runs[mode] = [SpaceActivity.objects.create(campaign=campaign, space=space)
                                for space in (self.local, self.foreign)]
+
+    def move(self, mode, table, action, value=None, user=None):
+        service = LandlordService if mode == 'landlord' else four_player
+        return service.act(mode, user or self.host, dict(code=table['code'], action=action, value=value,
+                                                         version=table['version'], round=table['round']))['table']
+
+    def test_bot_seat_lifecycle(self):
+        mode = 'mahjong'
+        empty = four_player.act(mode, self.host, dict(action='create'))['table']
+        room = self.move(mode, empty, 'add_bot', 1)
+        self.assertEqual(len(self.move(mode, empty, 'add_bot', 2)['seats']), 2)  # stale
+        summary, = four_player.lobby(mode, self.guest)['rooms']
+        self.assertEqual((summary['count'], summary['bots']), (2, 1))
+        for action, value in [('add_bot', 1), ('add_bot', True), ('add_bot', 4), ('seat', 1), ('remove_bot', 0)]:
+            with self.assertRaises(type(FourPlayerErrors.INVALID)):
+                self.move(mode, room, action, value)
+        guest = four_player.act(mode, self.guest, dict(action='join', code=room['code']))['table']
+        self.assertEqual(guest['your_seat'], 2)
+        self.move(mode, guest, 'leave')
+        guest = four_player.lobby(mode, self.guest)['table']
+        self.assertEqual(guest['host'], 2)
+        self.assertFalse(guest['seats'][0]['offline'])
+        guest = self.move(mode, guest, 'remove_bot', 1, self.guest)
+        self.assertEqual(len(guest['seats']), 1)
+        guest = self.move(mode, guest, 'add_bot', 0, self.guest)
+        self.move(mode, guest, 'leave', user=self.guest)
+        self.assertEqual(FourPlayerTable.objects.get(code=room['code']).status, 'abandoned')
+
+    def test_bot_tables_play_unranked_and_rematch(self):
+        for mode in TABLE_MODES:
+            with self.subTest(mode=mode):
+                landlord = mode == 'landlord'
+                service = LandlordService if landlord else four_player
+                model = LandlordTable if landlord else FourPlayerTable
+                room = service.act(mode, self.host, dict(action='create'))['table']
+                for pos in ([1, 2] if landlord else [3] if mode in ('relay', 'holdem') else [1, 2, 3]):
+                    room = self.move(mode, room, 'add_bot', pos)
+                if not landlord:
+                    room = self.move(mode, room, 'ready', True)
+                    self.assertTrue(room['can_start'])
+                    room = self.move(mode, room, 'start')
+                self.assertTrue(room['practice'])
+                self.assertNotIn('hand', room['seats'][1])
+                self.assertTrue(room['seats'][1]['member']['bot'])
+                self.assertTrue(room['seats'][1]['trustee'])
+                self.assertEqual(model.objects.get(code=room['code']).seats.count(), 1)
+                room = self.move(mode, room, 'trustee', True)
+                for _ in range(900):
+                    if room['status'] == 'finished':
+                        break
+                    model.objects.filter(code=room['code']).update(deadline=timezone.now())
+                    room = service.lobby(mode, self.host)['table']
+                self.assertEqual(room['status'], 'finished')
+                room = self.move(mode, room, 'ready', True)
+                room = self.move(mode, room, 'start')
+                self.assertTrue(room['seats'][1]['trustee'])
+                self.move(mode, room, 'leave')
+                self.assertFalse(FourPlayerResult.objects.exists())
+                self.assertFalse(LandlordRoundResult.objects.exists())
+
+    def test_duel_bot_practice(self):
+        def act(action, **kwargs):
+            return NumberDuelService.act('number_duel', self.host, dict(action=action, **kwargs))
+        room = act('create', room_flow=2)
+        duel = act('add_bot', id=room['id'])
+        self.assertTrue(duel['opponent']['bot'])
+        self.assertIsNone(duel['opponent_secret'])
+        self.assertFalse(duel['funded'])
+        self.assertFalse(NumberDuelService.lobby('number_duel', self.guest)['rooms'])
+        duel = act('secret', id=room['id'], value='1234')
+        for i in range(1, 31):
+            duel = act('guess', id=room['id'], round=i, value='1111')
+            self.assertEqual(len(duel['guesses']), 2 * i)
+            if duel['status'] == 'finished':
+                break
+        self.assertEqual(duel['status'], 'finished')
+        self.assertFalse(NumberDuelReward.objects.exists())
+        self.assertEqual(NumberDuelService.lobby('number_duel', self.host)['daily']['matches'], 0)
 
     def test_waiting_tables_are_discoverable_across_spaces_with_reconnect_and_voice(self):
         from Activity.room_lifecycle import playing_game

@@ -242,3 +242,22 @@ def move(b, seat, action, amount=None, *, leaving=False):
 def automatic(board):
     seat = board['turn']
     move(board, seat, 'fold' if limits(board, seat)['call'] else 'check')
+
+
+def bot_turn(board):
+    """Play only from hole cards, visible board and betting information."""
+    seat = board['turn']
+    legal = limits(board, seat)
+    hand = board['hands'][seat]
+    if board['community']:
+        strength = best(hand + board['community'])[0][0]
+    else:
+        ranks = [2 if c // 4 == 12 else 3 + c // 4 for c in hand]
+        strength = 2 if ranks[0] == ranks[1] else int(max(ranks) >= 12 or hand[0] % 4 == hand[1] % 4)
+    blind = board['blind']
+    if legal['can_raise'] and strength >= 2 and max(board['bets']) <= blind:
+        return move(board, seat, 'raise', legal['minimum'])
+    if not legal['call']:
+        return move(board, seat, 'check')
+    budget = max(blind, sum(board['paid']) * (strength + 1) // 4)
+    move(board, seat, 'call' if strength >= 3 or legal['call'] <= budget else 'fold')
