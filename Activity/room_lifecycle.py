@@ -181,7 +181,7 @@ def guard_entry(user, run, now, busy):
             raise busy
 
 
-def playing_game(uid, now):
+def playing_games(user_ids, now):
     # Share only the campaign, never the room code, seats or originating space.
     key = 'activity:playing-campaigns:v1'
     users = None if connection.in_atomic_block else cache.get(key)
@@ -198,10 +198,12 @@ def playing_game(uid, now):
             users[host] = users[guest] = game
         if not connection.in_atomic_block:
             cache.set(key, users, 2)
-    if uid in users:
-        campaign, title, title_en = users[uid]
-        return dict(key=campaign, title=title, title_en=title_en)
-    return None
+    return {uid: dict(key=users[uid][0], title=users[uid][1], title_en=users[uid][2])
+            for uid in user_ids if uid in users}
+
+
+def playing_game(uid, now):
+    return playing_games([uid], now).get(uid)
 
 
 def gaming(uid, now):

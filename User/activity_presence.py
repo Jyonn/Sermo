@@ -6,12 +6,13 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from django.db import transaction
+from django.db.models import Q
 from django.http import JsonResponse
 from django.utils import timezone
 from django.views import View
 
-from Activity.room_lifecycle import playing_game
-from Friendship.models import Friendship, FriendshipStatusChoice
+from Activity.room_lifecycle import playing_games
+from Friendship.models import Friendship
 from Message.providers.pocklo import share_token
 from User.models import ListeningPresence, User
 from User.presence import effective_presence_mode, public_presence
@@ -23,6 +24,16 @@ SONG_PAGES = {
     'qq_music': 'https://y.qq.com/n/ryqq/songDetail/{}',
     'qishui_music': 'https://music.douyin.com/qishui/share/track?track_id={}',
     'kuwo_music': 'https://www.kuwo.cn/play_detail/{}',
+}
+
+
+COVER_HOSTS = {
+    'netease_music': r'p\d+\.music\.126\.net',
+    'qq_music': r'y\.gtimg\.cn',
+    'kugou_music': r'img\w*\.kugou\.com',
+    'kuwo_music': r'[\w.-]+\.kuwo\.cn',
+    'apple_music': r'is\d+[-\w]*\.mzstatic\.com',
+    'qishui_music': r'[\w.-]+\.(?:douyinpic|byteimg)\.com',
 }
 
 
@@ -51,7 +62,17 @@ def track_summary(track):
         url = f'https://www.kugou.com/song/#hash={song}'
     else:
         raise ValueError()
-    return dict(provider=provider, title=title.strip()[:255], artists=[a[:100] for a in artists[:8]], url=url)
+    summary = dict(provider=provider, title=title.strip()[:255], artists=[a[:100] for a in artists[:8]], url=url)
+    if provider == 'pocklo_music':
+        # Resolve artwork with the recipient's public share session.
+        if re.fullmatch(r'[\da-fA-F]{8}(?:-[\da-fA-F]{4}){3}-[\da-fA-F]{12}', song):
+            summary['song_id'] = song
+    else:
+        cover = track.get('cover_url')
+        if (isinstance(cover, str) and len(cover) <= 1024 and
+                re.fullmatch(r'https://' + COVER_HOSTS[provider] + r'/[a-zA-Z0-9._/~%+-]+', cover)):
+            summary['cover_url'] = cover
+    return summary
 
 
 class ListeningView(View):
@@ -83,26 +104,36 @@ class ListeningView(View):
         return {}
 
 
+def friend_activities(viewer, user_ids, now):
+    """One visibility policy for the private chat list and individual profiles."""
+    if not user_ids:
+        return {}
+    relations = Friendship.accepted_relations_of(viewer).filter(
+        Q(user_low_id__in=user_ids) | Q(user_high_id__in=user_ids))
+    allowed = {viewer.pk}
+    for low, high in relations.values_list('user_low_id', 'user_high_id'):
+        allowed.add(high if low == viewer.pk else low)
+    users = User.objects.filter(pk__in=allowed.intersection(user_ids), space_id=viewer.space_id,
+                                is_deleted=False, last_heartbeat__gt=User.online_heartbeat_cutoff(now))
+    games, music = [], []
+    for user in users.only('last_heartbeat', 'interface_preferences'):
+        if not public_presence(user, now)['is_alive']:
+            continue
+        prefs = user.interface_preferences or {}
+        if prefs.get('show_game_status', True):
+            games.append(user.pk)
+        if prefs.get('show_music_status', True):
+            music.append(user.pk)
+    result = {}
+    if games:
+        result = {uid: {'game': game} for uid, game in playing_games(games, now).items()}
+    tracks = ListeningPresence.objects.filter(user_id__in=music, expires_at__gt=now)
+    for uid, track in tracks.values_list('user_id', 'track'):
+        result.setdefault(uid, {})['music'] = track
+    return result
+
+
 class FriendActivitiesView(View):
     @auth.require_user
     def get(self, request, user_id):
-        viewer = request.user
-        user = User.objects.filter(pk=user_id, space_id=viewer.space_id, is_deleted=False).first()
-        if not user:
-            return {}
-        if user.pk != viewer.pk:
-            relation = Friendship.between(user, viewer)
-            if not relation or relation.status != FriendshipStatusChoice.ACCEPTED:
-                return {}
-        now = timezone.now()
-        if not public_presence(user, now)['is_alive']:
-            return {}
-        prefs = user.interface_preferences or {}
-        result = {}
-        if prefs.get('show_game_status', True) and (game := playing_game(user.pk, now)):
-            result['game'] = game
-        if prefs.get('show_music_status', True):
-            track = ListeningPresence.objects.filter(user=user, expires_at__gt=now).values_list('track', flat=True).first()
-            if track:
-                result['music'] = track
-        return result
+        return friend_activities(request.user, {user_id}, timezone.now()).get(user_id, {})

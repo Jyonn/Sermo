@@ -72,6 +72,7 @@ class APIPacker:
         if not isinstance(response, HttpResponse):
             response = self.pack(response, getattr(request, 'wechat_content_safety', None))
         private_paths = {
+            '/chats',
             '/users/me/login-devices',
             '/messages/video-quality',
             '/users/refresh', '/users/logout',

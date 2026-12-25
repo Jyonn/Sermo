@@ -6,6 +6,8 @@ from django.test import TestCase
 from django.utils import timezone
 
 from Friendship.models import Friendship
+from Chat.models import Chat
+from User.activity_presence import friend_activities, track_summary
 from Space.models import Space
 from User.models import User, ListeningPresence
 from utils.auth import get_login_token
@@ -40,11 +42,12 @@ class ActivityPresenceTests(TestCase):
         return self.client.post('/users/me/interface-preferences', dict(patch=changes),
                                 content_type='application/json', **self.headers)
 
-    @patch('User.activity_presence.playing_game', return_value=dict(key='uno', title='UNO', title_en='UNO'))
+    @patch('User.activity_presence.playing_games')
     def test_visibility_is_independent_and_only_for_friends(self, game):
+        game.return_value = {self.user.pk: dict(key='uno', title='UNO', title_en='UNO')}
         self.assertEqual(self.share(self.track).status_code, 200)
         self.save(presence_mode='busy')
-        self.assertEqual(self.read(), dict(game=game.return_value, music=dict(
+        self.assertEqual(self.read(), dict(game=game.return_value[self.user.pk], music=dict(
             provider='netease_music', title='Test', artists=['Artist'], url='https://music.163.com/#/song?id=123')))
         self.assertEqual(self.read(self.other), {})
         self.assertNotIn('music', self.user.json_friend(self.other))
@@ -61,6 +64,39 @@ class ActivityPresenceTests(TestCase):
         self.save(presence_mode='online')
         User.objects.filter(pk=self.user.pk).update(last_heartbeat=timezone.now()-timedelta(hours=1))
         self.assertEqual(self.read(), {})
+
+    def test_chat_poll_shares_visibility_and_clears_stale_state(self):
+        Chat.get_or_create_direct(self.friend, self.user)
+        cover = 'https://p2.music.126.net/path/cover.jpg'
+        self.share(dict(self.track, cover_url=cover))
+        def poll():
+            response = self.client.get('/chats/', **self.auth(self.friend))
+            self.assertIn('no-store', response['Cache-Control'])
+            return response.json()['body'][0].get('activities', {})
+        game = dict(key='mahjong', title='麻将', title_en='Mahjong')
+        with patch('User.activity_presence.playing_games', return_value={self.user.pk: game}):
+            self.assertEqual(poll(), self.read())
+            self.assertEqual(poll()['music']['cover_url'], cover)
+            self.assertEqual(poll()['game'], game)
+            compact = self.client.get('/chats/?format=compact-v1', **self.auth(self.friend))
+            self.assertContains(compact, 'cover.jpg')
+        self.save(show_music_status=False)
+        self.assertEqual(poll(), {})
+        self.save(show_music_status=True)
+        self.share(self.track)
+        self.save(presence_mode='invisible')
+        self.assertEqual(poll(), {})
+
+    def test_activity_queries_batched_and_artwork_limited(self):
+        for cover in ('https://p1.music.126.net/abc?token=secret', 'https://other.test/p1.music.126.net/',
+                      'https://p1.music.126.net@other.test/a', 'blob:private'):
+            self.assertNotIn('cover_url', track_summary(dict(self.track, cover_url=cover)))
+        Friendship.ensure_locked_friendship(self.other, self.friend)
+        self.share(self.track)
+        with patch('User.activity_presence.playing_games', return_value={}) as games, self.assertNumQueries(3):
+            batch = friend_activities(self.friend, {self.user.pk, self.other.pk}, timezone.now())
+        games.assert_called_once()
+        self.assertEqual(set(batch), {self.user.pk})
 
     def test_stop_is_device_scoped_and_stale_tracks_expire(self):
         self.share(self.track)

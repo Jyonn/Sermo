@@ -12,6 +12,7 @@ from Message.params import MessageParams
 from Message.validators import MessageErrors
 from Friendship.models import Friendship, FriendshipStatusChoice
 from Space.models import SpaceOperator
+from User.activity_presence import friend_activities
 from utils import auth
 from utils.content_safety import ContentSafetyScene, check_user_text
 
@@ -56,6 +57,18 @@ class ChatListView(View):
             raise ChatErrors.FORBIDDEN
         chats = Chat.get_user_chats(request.user, purpose=purpose, submission_role=submission_role)
         payloads = [self.build_chat_payload(chat, request.user, request) for chat in chats]
+        if purpose == ChatPurposeChoice.NORMAL:
+            direct = []
+            for row in payloads:
+                if row['group'] or row.get('purpose', 'normal') != 'normal':
+                    continue
+                peers = [m['user_id'] for m in row['members'] if m['user_id'] != request.user.pk]
+                if len(peers) == 1:
+                    direct.append((row, peers[0]))
+            activities = friend_activities(request.user, {uid for _, uid in direct}, timezone.now())
+            for row, uid in direct:
+                if uid in activities:
+                    row['activities'] = activities[uid]
         payloads.sort(key=lambda item: (bool(item['pinned']), item['last_chat_at']), reverse=True)
         if request.GET.get('format') == 'compact-v1':
             return compact_chat_list(payloads, accept_gzip='gzip' in request.headers.get('Accept-Encoding', '').lower())
