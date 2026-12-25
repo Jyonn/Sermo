@@ -27,6 +27,10 @@ SONG_PAGES = {
 }
 
 
+# Public Frienden releases only. Never forward a listener's temporary audio URL.
+LETTER_TRACK = 'https://api.sermo.jyonn.space/resources/assets/813/display/d97b591163bbafdea2993e0ee3f1d952f462f5340d3ac055642ef9833890366f'
+LETTER_ID = 'letter-2026-v5'
+
 COVER_HOSTS = {
     'netease_music': r'p\d+\.music\.126\.net',
     'qq_music': r'y\.gtimg\.cn',
@@ -38,7 +42,7 @@ COVER_HOSTS = {
 
 
 def track_summary(track):
-    # Never relay playback URLs, lyrics, signed covers or library credentials.
+    # Never relay client-supplied URLs, lyrics, signed covers or library credentials.
     if not isinstance(track, dict):
         raise ValueError()
     provider = track.get('provider')
@@ -49,6 +53,9 @@ def track_summary(track):
             or not isinstance(title, str) or not title.strip() or not isinstance(artists, list)
             or any(not isinstance(name, str) for name in artists)):
         raise ValueError()
+    if provider == 'frienden_music' and song == LETTER_ID:
+        return dict(provider=provider, song_id=LETTER_ID, title='又一年，友间', artists=['Frienden'],
+                    url=LETTER_TRACK, audio_url=LETTER_TRACK)
     if provider in SONG_PAGES:
         url = SONG_PAGES[provider].format(song)
     elif provider == 'pocklo_music' and (token := share_token(track.get('canonical_url'))):
@@ -70,7 +77,8 @@ def track_summary(track):
     else:
         cover = track.get('cover_url')
         if (isinstance(cover, str) and len(cover) <= 1024 and
-                re.fullmatch(r'https://' + COVER_HOSTS[provider] + r'/[a-zA-Z0-9._/~%+-]+', cover)):
+                # NetEase uses padded Base64 path segments ending in '=' or '=='.
+                re.fullmatch(r'https://' + COVER_HOSTS[provider] + r'/[a-zA-Z0-9._/~%+=-]+', cover)):
             summary['cover_url'] = cover
     return summary
 

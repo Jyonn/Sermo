@@ -67,7 +67,7 @@ class ActivityPresenceTests(TestCase):
 
     def test_chat_poll_shares_visibility_and_clears_stale_state(self):
         Chat.get_or_create_direct(self.friend, self.user)
-        cover = 'https://p2.music.126.net/path/cover.jpg'
+        cover = 'https://p2.music.126.net/abc_def-0123==/cover.jpg'
         self.share(dict(self.track, cover_url=cover))
         def poll():
             response = self.client.get('/chats/', **self.auth(self.friend))
@@ -88,7 +88,7 @@ class ActivityPresenceTests(TestCase):
         self.assertEqual(poll(), {})
 
     def test_activity_queries_batched_and_artwork_limited(self):
-        for cover in ('https://p1.music.126.net/abc?token=secret', 'https://other.test/p1.music.126.net/',
+        for cover in ('https://p1.music.126.net/abc==/img.jpg?token=secret', 'https://other.test/p1.music.126.net/',
                       'https://p1.music.126.net@other.test/a', 'blob:private'):
             self.assertNotIn('cover_url', track_summary(dict(self.track, cover_url=cover)))
         Friendship.ensure_locked_friendship(self.other, self.friend)
@@ -113,6 +113,17 @@ class ActivityPresenceTests(TestCase):
         self.assertEqual(self.share(dict(self.track, provider='pocklo_music')).status_code, 400)
         self.assertEqual(self.share(dict(self.track, song_id='javascript:alert')).status_code, 400)
         self.assertFalse(ListeningPresence.objects.exists())
+
+    def test_public_frienden_audio_comes_from_catalog_only(self):
+        song = dict(self.track, provider='frienden_music', song_id='letter-2026-v5',
+                    audio_url='https://example.test/private?token=secret')
+        self.share(song)
+        public = self.read()['music']
+        self.assertIn('/resources/assets/813/display/', public['audio_url'])
+        self.assertNotIn('secret', str(public))
+        self.assertEqual(public['artists'], ['Frienden'])
+        self.assertEqual(self.share(dict(song, song_id='other')).status_code, 400)
+        self.assertNotIn('audio_url', track_summary(self.track))
 
     def test_binding_is_in_private_snapshot(self):
         with patch('User.interface_preferences.chronelle_bound', return_value=True):
