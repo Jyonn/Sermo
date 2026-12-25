@@ -14,7 +14,7 @@ def pack_records(records):
     return {'schemas': schemas, 'rows': rows}
 
 
-def compact_chat_list(chats, *, accept_gzip=False):
+def compact_chat_list(chats, *, accept_gzip=False, self_activities=None):
     users, user_ids = [], {}
 
     def user_ref(user):
@@ -51,6 +51,8 @@ def compact_chat_list(chats, *, accept_gzip=False):
         row['last_message'] = message_refs(chat['last_message'])
         rows.append(row)
     compact = {'format': 'compact-v1', 'users': pack_records(users), 'chats': pack_records(rows)}
+    if self_activities:
+        return {**compact, 'self_activities': self_activities}
     # Tiny lists may cost more with tables; the client accepts either representation.
     def size(value):
         encoded = json.dumps(value, ensure_ascii=False, separators=(',', ':'), default=str).encode()

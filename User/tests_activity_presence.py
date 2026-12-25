@@ -114,6 +114,15 @@ class ActivityPresenceTests(TestCase):
         self.assertEqual(self.share(dict(self.track, song_id='javascript:alert')).status_code, 400)
         self.assertFalse(ListeningPresence.objects.exists())
 
+    def test_own_header_uses_chat_poll_even_before_first_conversation(self):
+        self.share(self.track)
+        def poll():
+            result = self.client.get('/chats/?format=compact-v1&self_activities=1', **self.headers).json()['body']
+            return result.get('self_activities') if isinstance(result, dict) else None
+        self.assertEqual(poll()['music']['title'], 'Test')
+        self.save(show_music_status=False)
+        self.assertIsNone(poll())
+
     def test_public_frienden_audio_comes_from_catalog_only(self):
         song = dict(self.track, provider='frienden_music', song_id='letter-2026-v5',
                     audio_url='https://example.test/private?token=secret')

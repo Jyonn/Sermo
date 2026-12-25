@@ -57,6 +57,7 @@ class ChatListView(View):
             raise ChatErrors.FORBIDDEN
         chats = Chat.get_user_chats(request.user, purpose=purpose, submission_role=submission_role)
         payloads = [self.build_chat_payload(chat, request.user, request) for chat in chats]
+        own = None
         if purpose == ChatPurposeChoice.NORMAL:
             direct = []
             for row in payloads:
@@ -65,13 +66,18 @@ class ChatListView(View):
                 peers = [m['user_id'] for m in row['members'] if m['user_id'] != request.user.pk]
                 if len(peers) == 1:
                     direct.append((row, peers[0]))
-            activities = friend_activities(request.user, {uid for _, uid in direct}, timezone.now())
+            ids = {uid for _, uid in direct}
+            if request.GET.get('self_activities') == '1':
+                ids.add(request.user.pk)
+            activities = friend_activities(request.user, ids, timezone.now())
+            own = activities.get(request.user.pk)
             for row, uid in direct:
                 if uid in activities:
                     row['activities'] = activities[uid]
         payloads.sort(key=lambda item: (bool(item['pinned']), item['last_chat_at']), reverse=True)
         if request.GET.get('format') == 'compact-v1':
-            return compact_chat_list(payloads, accept_gzip='gzip' in request.headers.get('Accept-Encoding', '').lower())
+            return compact_chat_list(payloads, self_activities=own,
+                                     accept_gzip='gzip' in request.headers.get('Accept-Encoding', '').lower())
         return payloads
 
 

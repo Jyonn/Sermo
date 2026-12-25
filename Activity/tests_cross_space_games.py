@@ -32,10 +32,12 @@ class CrossSpaceGamesTests(TestCase):
                                for space in (self.local, self.foreign)]
 
     def test_waiting_tables_are_discoverable_across_spaces_with_reconnect_and_voice(self):
+        from Activity.room_lifecycle import playing_game
         for mode in TABLE_MODES:
             with self.subTest(mode=mode):
                 service = LandlordService if mode == 'landlord' else four_player
                 room = service.act(mode, self.host, {'action': 'create'})['table']
+                self.assertEqual(playing_game(self.host.pk, timezone.now())['key'], mode)
                 code = room['code']
                 waiting, = service.lobby(mode, self.guest)['rooms']
                 self.assertEqual(waiting['code'], code)
@@ -70,8 +72,10 @@ class CrossSpaceGamesTests(TestCase):
                                                    round=current['round']))
 
     def test_number_duel_code_join_and_member_only_match(self):
+        from Activity.room_lifecycle import playing_game
         game = NumberDuelService
         room = game.act('number_duel', self.host, {'action':'create','room_flow':2})
+        self.assertEqual(playing_game(self.host.pk, timezone.now())['key'], 'number_duel')
         code = room['code']
         waiting, = game.lobby('number_duel', self.guest)['rooms']
         self.assertTrue(waiting['host']['other_space'])
@@ -228,12 +232,16 @@ class CrossSpaceGamesTests(TestCase):
         self.assertEqual(table.host_position, 1)
 
     def test_room_timeout_and_presence(self):
+        from Activity.room_lifecycle import playing_game
         from User.presence import public_presence
         from django.core.management import call_command
         game = 'landlord'
         room = LandlordService.act(game, self.host, dict(action='create'))['table']
+        self.assertEqual(playing_game(self.host.pk, timezone.now())['key'], game)
+        self.assertIsNone(playing_game(self.guest.pk, timezone.now()))
         code = room['code']
         LandlordService.act(game, self.guest, dict(action='join', code=code))
+        self.assertEqual(playing_game(self.guest.pk, timezone.now())['key'], game)
         row = LandlordTable.objects.get(code=code)
 
         def absent(seconds):
@@ -243,13 +251,13 @@ class CrossSpaceGamesTests(TestCase):
         absent(11)
         self.assertTrue(LandlordService.lobby(game, self.guest)['table']['seats'][0]['offline'])
         absent(41)
+        self.assertIsNone(playing_game(self.host.pk, timezone.now()))
         call_command('tick_game_rooms')
         self.assertIsNone(LandlordService.lobby(game, self.host)['table'])
         self.assertEqual(LandlordService.lobby(game, self.guest)['table']['host'], 1)
         for user in (self.host, self.observer):
             LandlordService.act(game, user, dict(action='join', code=code))
         self.host.interface_preferences = dict(presence_mode='busy')
-        from Activity.room_lifecycle import playing_game
         self.assertEqual(public_presence(self.host)['presence_status'], 'busy')
         self.assertEqual(playing_game(self.host.pk, timezone.now())['key'], game)
         row.refresh_from_db()

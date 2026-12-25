@@ -17,7 +17,11 @@ IDLE = timedelta(minutes=15)
 
 def age(room, uid, now):
     fallback = room.created_at if isinstance(room, NumberDuel) else room.updated_at
-    return now.timestamp() - (room.room_state or {}).get(str(uid), fallback.timestamp())
+    return heartbeat_age(room.room_state, uid, fallback, now)
+
+
+def heartbeat_age(state, uid, fallback, now):
+    return now.timestamp() - (state or {}).get(str(uid), fallback.timestamp())
 
 
 def offline(room, uid, now):
@@ -143,6 +147,11 @@ def change_seat(table, seats, own, data, capacity, now, invalid):
     seats[target] = mover
 
 
+def occupied_tables(now):
+    return (Q(status__in=BETWEEN_ROUNDS, updated_at__gt=now - timedelta(seconds=ROOM_WAIT)) |
+            Q(status__in=PLAYING, updated_at__gt=now - IDLE))
+
+
 def guard_entry(user, run, now, busy):
     """Serialize admissions across campaigns, including concurrent first joins."""
     from User.models import User, account_switch_phone_variants
@@ -156,9 +165,7 @@ def guard_entry(user, run, now, busy):
     ids = set(User.objects.filter(pk__in=members).order_by('pk').select_for_update().values_list('pk', flat=True))
     active = Q(run__ends_at__isnull=True) | Q(run__ends_at__gt=now)
     for model in (LandlordTable, FourPlayerTable):
-        rows = model.objects.filter(active, seats__user_id__in=ids).filter(
-            Q(status__in=BETWEEN_ROUNDS, updated_at__gt=now - timedelta(seconds=ROOM_WAIT)) |
-            Q(status__in=PLAYING, updated_at__gt=now - IDLE))
+        rows = model.objects.filter(active, occupied_tables(now), seats__user_id__in=ids)
         for table in rows:
             members = set(table.seats.values_list('user_id', flat=True)) & ids
             if table.run.campaign_id == run.campaign_id:
@@ -183,19 +190,25 @@ def guard_entry(user, run, now, busy):
 
 def playing_games(user_ids, now):
     # Share only the campaign, never the room code, seats or originating space.
-    key = 'activity:playing-campaigns:v1'
+    key = 'activity:playing-campaigns:v2'
     users = None if connection.in_atomic_block else cache.get(key)
     if users is None:
         users = {}
         active = Q(run__campaign__enabled=True) & (Q(run__ends_at__isnull=True) | Q(run__ends_at__gt=now))
         fields = ('run__campaign__key', 'run__campaign__title', 'run__campaign__title_en')
         for model in (LandlordTable, FourPlayerTable):
-            rooms = model.objects.filter(active, status__in=PLAYING, updated_at__gt=now-IDLE)
-            for player, *game in rooms.values_list('seats__user_id', *fields):
-                users[player] = game
-        duels = NumberDuel.objects.filter(active, status='playing', deadline__gt=now)
-        for host, guest, *game in duels.values_list('host_id', 'guest_id', *fields):
-            users[host] = users[guest] = game
+            rooms = model.objects.filter(active, occupied_tables(now))
+            rows = rooms.values_list('seats__user_id', 'status', 'room_state', 'updated_at', *fields)
+            for uid, status, state, updated, *game in rows:
+                if uid and (status in PLAYING or heartbeat_age(state, uid, updated, now) < OFFLINE + GRACE):
+                    users[uid] = game
+        duels = NumberDuel.objects.filter(active, deadline__gt=now).exclude(status='finished')
+        for duel in duels.select_related('run__campaign').only(
+                'status', 'host_id', 'guest_id', 'created_at', 'room_state', *fields):
+            campaign = duel.run.campaign
+            for player in (duel.host_id, duel.guest_id):
+                if player and (duel.status == 'playing' or not expired(duel, player, now)):
+                    users[player] = [campaign.key, campaign.title, campaign.title_en]
         if not connection.in_atomic_block:
             cache.set(key, users, 2)
     return {uid: dict(key=users[uid][0], title=users[uid][1], title_en=users[uid][2])

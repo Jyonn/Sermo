@@ -116,8 +116,9 @@ def friend_activities(viewer, user_ids, now):
     """One visibility policy for the private chat list and individual profiles."""
     if not user_ids:
         return {}
+    peers = set(user_ids) - {viewer.pk}
     relations = Friendship.accepted_relations_of(viewer).filter(
-        Q(user_low_id__in=user_ids) | Q(user_high_id__in=user_ids))
+        Q(user_low_id__in=peers) | Q(user_high_id__in=peers))
     allowed = {viewer.pk}
     for low, high in relations.values_list('user_low_id', 'user_high_id'):
         allowed.add(high if low == viewer.pk else low)
