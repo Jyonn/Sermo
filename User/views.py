@@ -578,7 +578,9 @@ class UserStateEventBaselineView(View):
     @auth.require_user
     def get(self, request: Request):
         from PlatformAdmin.operations import flags_for
-        return dict(next_after=UserStateEvent.baseline(request.user), features=flags_for(request.user))
+        from User.login_devices import device_state
+        return dict(next_after=UserStateEvent.baseline(request.user), features=flags_for(request.user),
+                    routine=device_state(request.user,request.login_id))
 
 
 class UserStateEventSyncView(View):
@@ -605,7 +607,9 @@ class UserStateEventSyncView(View):
             user=request.user, chat_id__in=read_ids, chat__chat_members__user=request.user,
             chat__chat_members__status=ChatMemberStatusChoice.ACTIVE).select_related('chat')
         from PlatformAdmin.operations import flags_for
+        from User.login_devices import device_state
         return dict(
+            routine=device_state(request.user,request.login_id),
             features=flags_for(request.user),
             read_states=[state.snapshot(state.chat, request.user) for state in states],
             events=[event.json() for event in events],

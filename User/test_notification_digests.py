@@ -151,6 +151,16 @@ class NotificationDigestTests(TestCase):
         self.assertFalse(online[NotificationRouteChannelChoice.EMAIL]['enabled'])
         self.assertFalse(online[NotificationRouteChannelChoice.SMS]['enabled'])
 
+    @patch('User.models.notificator.mail')
+    @patch('User.login_devices.is_quiet', return_value=True)
+    def test_quiet_skips_delivery_but_retains_message(self, quiet, mail):
+        message = self.create_notified_message('silent')
+        NotificationChannelCursor.process_due()
+        mail.assert_not_called()
+        self.assertTrue(Message.objects.filter(pk=message.pk).exists())
+        self.assertTrue(NotificationDelivery.objects.filter(
+            event__user=self.recipient,status=NotificationDeliveryStatusChoice.SKIPPED,detail='quiet_hours').exists())
+
     @patch('User.models.notificator.mail', return_value={'request_id': 'digest-1'})
     def test_due_messages_are_merged_and_cursor_advances(self, mail):
         first = self.create_notified_message('first')

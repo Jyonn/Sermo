@@ -34,6 +34,33 @@ class LoginDeviceTests(TestCase):
     def remove(self, key):
         return self.client.delete(self.path + '/' + key, **self.headers(self.phone))
 
+    def test_alias_and_batch_logout_are_scoped(self):
+        first, second = self.sessions(self.phone)
+        result=self.client.post(self.path,{'id':second['id'],'alias':'Desk'},content_type='application/json',**self.headers(self.phone))
+        self.assertEqual(result.status_code,200)
+        self.assertEqual(self.sessions(self.pc)[0]['alias'],'Desk')
+        self.assertEqual(self.client.delete(self.path,**self.headers(self.phone)).status_code,200)
+        self.assertEqual(self.sessions(self.phone),[first])
+        self.assertNotEqual(self.client.get(self.path,**self.headers(self.pc)).status_code,200)
+        self.assertEqual(len(self.sessions(self.peer)),1)
+
+    def test_wrap_midnight_and_scope(self):
+        from User.login_devices import is_quiet
+        path='/users/me/quiet-hours'
+        value=dict(start=1380,end=420,zone='Asia/Shanghai')
+        def save(row):
+            return self.client.post(path,row,content_type='application/json',**self.headers(self.phone))
+        self.assertEqual(save(value).json()['body']['quiet'],value)
+        at=timezone.now().replace(hour=15,minute=0)
+        self.assertTrue(is_quiet(self.user.pk,at))
+        self.assertTrue(is_quiet(self.user.pk,at+timedelta(hours=6)))
+        self.assertFalse(is_quiet(self.user.pk,at+timedelta(hours=8)))
+        self.assertFalse(is_quiet(self.other.pk,at))
+        self.assertNotEqual(save(dict(value,zone='nowhere')).status_code,200)
+        self.assertNotEqual(save(dict(value,start=420)).status_code,200)
+        self.assertEqual(save(dict(enabled=False)).status_code,200)
+        self.assertFalse(is_quiet(self.user.pk,at))
+
     def test_rotation_and_retry_keep_one_device_and_removal_invalidates_both_tokens(self):
         initial = self.sessions(self.phone)
         self.assertEqual([row['current'] for row in initial], [True, False])

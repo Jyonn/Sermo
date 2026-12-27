@@ -1905,6 +1905,12 @@ class UserEmojiUsage(models.Model):
         ]
 
 
+class AccountRoutine(models.Model):
+    user = models.OneToOneField(User, on_delete=models.CASCADE, primary_key=True)
+    aliases = models.JSONField(default=dict)
+    quiet = models.JSONField(default=dict)
+
+
 class RefreshToken(models.Model):
     # Stable for one login across rotations. Pre-upgrade credentials start unlabelled.
     login_id = models.UUIDField(null=True, db_index=True)
@@ -3721,6 +3727,15 @@ class NotificationDelivery(models.Model):
             last_heartbeat__gte=cutoff,
         ).exists()
 
+    def _skip_quiet(self):
+        from User.login_devices import is_quiet
+        if not is_quiet(self.event.user_id):
+            return False
+        self.status = NotificationDeliveryStatusChoice.SKIPPED
+        self.detail = 'quiet_hours'
+        self.save(update_fields=['status', 'detail'])
+        return True
+
     def _skip_online_push(self):
         if not self._recipient_active_at_message_time(self.event):
             return False
@@ -3736,7 +3751,7 @@ class NotificationDelivery(models.Model):
             self.detail = 'call_expired'
             self.save(update_fields=['status', 'detail'])
             return self
-        if self._skip_stale_research() or self._skip_hidden_square_comment() or self._skip_online_push():
+        if self._skip_stale_research() or self._skip_hidden_square_comment() or self._skip_online_push() or self._skip_quiet():
             return self
         from utils.webpush import WebPushNotConfigured, is_expired_subscription_error, send_web_push
 
@@ -4027,6 +4042,13 @@ class NotificationDelivery(models.Model):
         if not deliveries:
             return []
         user = deliveries[0].event.user
+        from User.login_devices import is_quiet
+        if is_quiet(user.pk):
+            for delivery in deliveries:
+                delivery.status = NotificationDeliveryStatusChoice.SKIPPED
+                delivery.detail = 'quiet_hours'
+            cls.objects.bulk_update(deliveries, ['status','detail'])
+            return deliveries
         target = cls._channel_target(user, pref.channel)
         attempted_at = timezone.now()
         try:
@@ -4104,7 +4126,7 @@ class NotificationDelivery(models.Model):
             self.detail = 'call_expired'
             self.save(update_fields=['status', 'detail'])
             return self
-        if self._skip_stale_research() or self._skip_hidden_square_comment():
+        if self._skip_stale_research() or self._skip_hidden_square_comment() or self._skip_quiet():
             return self
         if self.channel == UserNotificationChoice.BARK and self._skip_online_push():
             return self
