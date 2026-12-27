@@ -112,8 +112,10 @@ class APIPacker:
         payload = _to_jsonable(payload)
         serialized = json.dumps(payload, ensure_ascii=False, default=str)
 
-        return HttpResponse(
+        result = HttpResponse(
             serialized,
             status=error.code,
             content_type='application/json; encoding=utf-8',
         )
+        result.application_error = isinstance(response, Error)
+        return result

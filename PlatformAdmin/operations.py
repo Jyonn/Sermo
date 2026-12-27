@@ -77,7 +77,10 @@ class HealthMiddleware:
         match = getattr(request, 'resolver_match', None)
         if match and request.method in ('GET', 'POST', 'PATCH', 'PUT', 'DELETE'):
             try:
-                record(f'{request.method} {match.route[:150]}', response.status_code,
+                status = response.status_code
+                if status < 400 and getattr(response,'application_error',False):
+                    status = -1
+                record(f'{request.method} {match.route[:150]}', status,
                        int((time.monotonic() - start) * 1000))
             except Exception:
                 # Reporting must never fail a user's request.
@@ -152,10 +155,11 @@ class OperationsView(View):
                 item['count'] += 1
                 continue
             for route, code, bucket, count in batch.metrics:
-                item = routes.setdefault(route, dict(route=route, count=0, errors=0, rejected=0, slow=0,
+                item = routes.setdefault(route, dict(route=route, count=0, errors=0, rejected=0, business=0, slow=0,
                                                      histogram=[0]*(len(BOUNDS)+1)))
                 item['count'] += count
                 item['errors'] += count if code >= 500 else 0
+                item['business'] += count if code == -1 else 0
                 item['rejected'] += count if 400 <= code < 500 else 0
                 item['slow'] += count if bucket >= 5 else 0
                 item['histogram'][bucket] += count

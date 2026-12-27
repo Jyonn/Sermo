@@ -64,3 +64,5 @@ class OperationsTests(TestCase):
             record('GET test/<int:id>',code,elapsed)
         row = next(r for r in self.dashboard()['health'] if 'test/<' in r['route'])
         self.assertEqual((row['count'],row['errors'],row['rejected'],row['slow'],row['p95']),(3,1,1,1,2000))
+        record('POST app',-1,4)
+        self.assertEqual(next(r for r in self.dashboard()['health'] if r['route']=='POST app')['business'],1)
