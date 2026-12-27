@@ -1,0 +1,59 @@
+import json
+from django.test import TestCase
+from Chat.models import Chat
+from Message.models import Message, MessageTypeChoice as Kind
+from Space.models import Space
+from User.models import User
+from Friendship.models import Friendship, FriendshipStatusChoice, SavedReference
+from utils import auth
+
+
+class LibraryTests(TestCase):
+    def setUp(self):
+        space=Space.objects.create(name='Home',slug='home',email='test@example.org')
+        self.me,self.peer,self.other=[User.create(space,name,verified=True) for name in ('A','B','C')]
+        self.relation=Friendship.objects.create(space=space,user_low=self.me,user_high=self.peer,status=FriendshipStatusChoice.ACCEPTED)
+        self.chat=Chat.get_or_create_direct(self.me,self.peer)
+        self.message=Message.create(self.chat,self.peer,Kind.TEXT,'A🐱你好')
+        self.tokens={u.pk:auth.get_login_token(u)['auth'] for u in [self.me,self.peer,self.other]}
+
+    def call(self,user,path='favorites',**payload):
+        headers={'HTTP_AUTHORIZATION':'Bearer '+self.tokens[user.pk]}
+        url='/friends/'+path
+        response=self.client.post(url,data=json.dumps(payload),content_type='application/json',**headers) if payload else self.client.get(url,**headers)
+        return response.json()['body']
+
+    def test_scope_and_revocation(self):
+        args=dict(id=self.message.pk,source='chat')
+        self.assertIsNone(self.call(self.other,**args))
+        self.assertEqual(self.call(self.me,excerpt=dict(start=1,length=2),**args)['text'],'🐱你')
+        self.assertEqual(self.call(self.me,note='note',tags=['tag','tag'],**args)['tags'],['tag'])
+        self.assertEqual(SavedReference.objects.count(),1)
+        self.assertEqual(self.call(self.peer)['items'],[])
+        self.message.is_deleted=True
+        self.message.save(update_fields=['is_deleted'])
+        item=self.call(self.me)['items'][0]
+        self.assertFalse(item['available'])
+        self.assertNotIn('text',item)
+        self.call(self.me,remove=True,**args)
+        self.assertFalse(SavedReference.objects.exists())
+
+    def test_private_timeline_and_shared_todo(self):
+        mine='together/'+str(self.peer.pk)
+        theirs='together/'+str(self.me.pk)
+        self.assertEqual(self.call(self.me,mine)['count'],1)
+        self.message.hide_for(self.me)
+        self.assertEqual(self.call(self.me,mine)['count'],0)
+        self.assertEqual(self.call(self.peer,theirs)['count'],1)
+        self.assertIsNone(self.call(self.other,mine))
+        row=self.call(self.me,mine,kind='task',title='picnic')
+        self.assertTrue(self.call(self.peer,theirs,done=True,id=row['id'])['done'])
+        self.assertIsNone(self.call(self.peer,theirs,remove=True,id=row['id']))
+        self.relation.status=FriendshipStatusChoice.DELETED
+        self.relation.save()
+        self.assertIsNone(self.call(self.me,mine))
+
+    def test_flash_never_saved(self):
+        Message.objects.filter(pk=self.message.pk).update(type=Kind.FLASH_IMAGE)
+        self.assertIsNone(self.call(self.me,id=self.message.pk,source='chat'))
+        self.assertFalse(SavedReference.objects.exists())

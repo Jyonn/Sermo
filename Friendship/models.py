@@ -18,6 +18,30 @@ class FriendshipStatusChoice(Choice):
     DELETED = 3
 
 
+class SavedReference(models.Model):
+    owner = models.ForeignKey(User, on_delete=models.CASCADE)
+    source = models.CharField(max_length=12)
+    original = models.PositiveBigIntegerField()
+    note = models.CharField(max_length=500, blank=True, default='')
+    tags = models.JSONField(default=list)
+    excerpt = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = ('owner','source','original')
+
+
+class SharedMemory(models.Model):
+    friendship = models.ForeignKey('Friendship', on_delete=models.CASCADE)
+    author = models.ForeignKey(User, on_delete=models.CASCADE)
+    kind = models.CharField(max_length=16)
+    title = models.CharField(max_length=100)
+    day = models.DateField(null=True)
+    done = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
 class Friendship(models.Model):
     validators = FriendshipValidator
     vldt = FriendshipValidator
