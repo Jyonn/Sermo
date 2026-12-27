@@ -9,7 +9,7 @@ from django.utils import timezone
 from django.views import View
 
 from Chat.models import Chat, ChatTypeChoice, ChatMemberStatusChoice, ChatPurposeChoice
-from Friendship.models import Friendship, SavedReference, SharedMemory
+from Friendship.models import Friendship, SavedReference, SharedMemory, PrivateContact
 from Friendship.validators import FriendshipErrors
 from Message.models import Message, MessageTypeChoice as Kind
 from PlatformAdmin.operations import require_feature
@@ -144,8 +144,10 @@ class FavoritesView(View):
         return serialize(ref,sources)
 
 
-def pair(user, peer, writing=False):
-    require_feature('relationships',user)
+def pair(user, peer, writing=False, feature='relationships'):
+    require_feature(feature,user)
+    if not valid_id(peer) or peer==user.pk:
+        raise FriendshipErrors.REQUEST_FORBIDDEN
     queryset = Friendship.accepted_relations_of(user)
     if writing:
         queryset = queryset.select_for_update()
@@ -153,6 +155,31 @@ def pair(user, peer, writing=False):
     if not friendship:
         raise FriendshipErrors.REQUEST_FORBIDDEN
     return friendship
+
+
+class ContactView(View):
+    @auth.require_user
+    def get(self, request, peer_id):
+        relation = pair(request.user,peer_id,feature='profile')
+        note = PrivateContact.objects.filter(owner=request.user,friendship=relation).values('note','tags').first()
+        return note or dict(note='',tags=[])
+
+    @auth.require_user
+    @transaction.atomic
+    def post(self, request, peer_id):
+        relation = pair(request.user,peer_id,writing=True,feature='profile')
+        data = body(request)
+        note = label(data.get('note'),300)
+        tags = data.get('tags')
+        if not isinstance(tags,list) or len(tags)>8:
+            raise FriendshipErrors.INVALID_TARGET
+        tags = list(dict.fromkeys(label(t,16) for t in tags if label(t,16)))
+        key = dict(owner=request.user, friendship=relation)
+        if not note and not tags:
+            PrivateContact.objects.filter(**key).delete()
+        else:
+            PrivateContact.objects.update_or_create(**key,defaults=dict(note=note,tags=tags))
+        return dict(note=note,tags=tags)
 
 
 def memory(row, user):
@@ -190,8 +217,9 @@ class TogetherView(View):
                                 ('music',rows.filter(type=Kind.TEXT).filter(Q(content__icontains='music.163.com')|
                                    Q(content__icontains='y.qq.com')|Q(content__icontains='pocklo.')))]:
             result['counts'][category] = subset.count()
-            for item in subset.order_by('-created_at','-pk')[:12]:
+            for item in subset.select_related('media_resource__asset').order_by('-created_at','-pk')[:12]:
                 result['moments'].append(dict(id=item.pk,category=category,at=item.created_at.timestamp(),
+                    thumbnail=item.media_blob_uri(request,thumbnail=True) if category=='photo' and item.media_resource_id else '',
                     text=item.readable_text()[:120] if category=='music' else ''))
         return result
 

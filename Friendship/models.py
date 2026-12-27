@@ -32,6 +32,16 @@ class SavedReference(models.Model):
         unique_together = ('owner','source','original')
 
 
+class PrivateContact(models.Model):
+    owner = models.ForeignKey(User, on_delete=models.CASCADE)
+    friendship = models.ForeignKey('Friendship', on_delete=models.CASCADE)
+    note = models.CharField(max_length=300,blank=True,default='')
+    tags = models.JSONField(default=list)
+
+    class Meta:
+        unique_together = ('owner','friendship')
+
+
 class SharedMemory(models.Model):
     friendship = models.ForeignKey('Friendship', on_delete=models.CASCADE)
     author = models.ForeignKey(User, on_delete=models.CASCADE)

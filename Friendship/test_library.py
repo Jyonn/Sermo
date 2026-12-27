@@ -23,6 +23,16 @@ class LibraryTests(TestCase):
         response=self.client.post(url,data=json.dumps(payload),content_type='application/json',**headers) if payload else self.client.get(url,**headers)
         return response.json()['body']
 
+    def test_private_notes_not_shared_with_contact(self):
+        route='contact/'+str(self.peer.pk)
+        note=self.call(self.me,route,note='sunday',tags=['team','team'])
+        self.assertEqual(note,dict(note='sunday',tags=['team']))
+        self.assertEqual(self.call(self.me,route),note)
+        self.assertEqual(self.call(self.peer,'contact/'+str(self.me.pk))['note'],'')
+        self.assertIsNone(self.call(self.other,route,note='write',tags=[]))
+        self.relation.delete()
+        self.assertIsNone(self.call(self.me,route))
+
     def test_scope_and_revocation(self):
         args=dict(id=self.message.pk,source='chat')
         self.assertIsNone(self.call(self.other,**args))
