@@ -53,6 +53,17 @@ class LibraryTests(TestCase):
         self.relation.save()
         self.assertIsNone(self.call(self.me,mine))
 
+    def test_inbox_scoped_and_tracks_source(self):
+        row=Message.objects.create(chat=self.chat,user=self.peer,type=Kind.WEATHER_CITY_REQUEST,content=json.dumps(
+            dict(weather_city_recipient_id=self.me.pk,weather_city_status='pending',weather_city_id='hidden')))
+        items=self.call(self.me,'inbox')['items']
+        self.assertEqual(items[0]['status'],'pending')
+        self.assertNotIn('hidden',str(items))
+        self.assertFalse(any(item['kind']=='city' for item in self.call(self.other,'inbox')['items']))
+        row.is_deleted=True
+        row.save()
+        self.assertFalse(any(item['kind']=='city' for item in self.call(self.me,'inbox')['items']))
+
     def test_flash_never_saved(self):
         Message.objects.filter(pk=self.message.pk).update(type=Kind.FLASH_IMAGE)
         self.assertIsNone(self.call(self.me,id=self.message.pk,source='chat'))
