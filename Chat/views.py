@@ -1,3 +1,5 @@
+import json
+from datetime import timedelta
 from django.db import transaction
 from django.utils import timezone
 from django.views import View
@@ -35,6 +37,7 @@ class ChatListView(View):
         read_state = ChatReadState.objects.filter(chat=chat, user=user).first() or ChatReadState()
         data.update(read_state.snapshot(chat, user))
         data['pinned'] = bool(preference and preference.pinned)
+        data['organizer'] = preference.organizer() if preference else None
         data['online_reminder_enabled'] = bool(preference and preference.online_reminder_enabled)
         data['statement_reminder_enabled'] = bool(preference and preference.statement_reminder_enabled)
         data['notifications_muted'] = bool(preference and preference.notifications_muted)
@@ -421,6 +424,52 @@ class GroupChatLeaveView(View):
             raise ChatErrors.NOT_GROUP_CHAT(chat=chat.id)
         chat.leave(request.user)
         return OK
+
+
+class OrganizerView(View):
+    @auth.require_user
+    @transaction.atomic
+    def post(self, request):
+        from PlatformAdmin.operations import require_feature
+        from User.models import UserStateEvent, UserStateEventKindChoice
+        require_feature('organizer', request.user)
+        try:
+            body = json.loads(request.body) if len(request.body) < 12000 else {}
+        except (ValueError, UnicodeError):
+            raise ChatErrors.FORBIDDEN
+        ids = body.get('ids') if isinstance(body, dict) else None
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= 100
+                or any(type(pk) is not int or not 0 < pk < 2**63 for pk in ids)):
+            raise ChatErrors.FORBIDDEN
+        chats = list(Chat.objects.select_for_update().filter(
+            space=request.user.space, is_deleted=False, pk__in=ids,
+            purpose__in=[ChatPurposeChoice.NORMAL, ChatPurposeChoice.RESEARCH] if request.user.space.research_enabled else [ChatPurposeChoice.NORMAL],
+            chat_members__user=request.user, chat_members__status=ChatMemberStatusChoice.ACTIVE).order_by('pk'))
+        if len(chats) != len(set(ids)):
+            raise ChatErrors.FORBIDDEN
+        action, value = body.get('action'), body.get('value')
+        items = []
+        for chat in chats:
+            if action == 'read':
+                through = (body.get('through') or {}).get(str(chat.pk)) if isinstance(body.get('through'),dict) else None
+                if type(through) is not int:
+                    raise ChatErrors.FORBIDDEN
+                items.append(ChatReadState.mark_read(chat, request.user, through).snapshot(chat, request.user))
+                continue
+            pref = ChatUserPreference.ensure(chat, request.user)
+            if action in ('priority','archived','pinned') and type(value) is bool:
+                setattr(pref, action, value)
+            elif action == 'folder' and isinstance(value, str) and len(value) <= 24 and (not value or value.isprintable()):
+                pref.folder = value.strip()
+            elif action == 'snoozed_until' and type(value) is int and value in (0,60,480,1440,10080):
+                pref.snoozed_until = timezone.now()+timedelta(minutes=value) if value else None
+            else:
+                raise ChatErrors.FORBIDDEN
+            pref.save(update_fields=[action,'updated_at'])
+            items.append(dict(chat_id=chat.pk, organizer=pref.organizer(), pinned=pref.pinned))
+        if action != 'read':
+            UserStateEvent.emit(request.user, UserStateEventKindChoice.CHATS_CHANGED)
+        return dict(items=items)
 
 
 class ChatReadView(View):

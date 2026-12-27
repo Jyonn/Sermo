@@ -2757,7 +2757,7 @@ class NotificationTopicPreference(models.Model):
     def is_enabled_for_event(cls, event, channel):
         if (event.payload or {}).get('kind') == 'voice_call':
             from Chat.models import ChatUserPreference
-            if ChatUserPreference.objects.filter(user=event.user, chat_id=event.payload.get('chat_id'), notifications_muted=True).exists():
+            if ChatUserPreference.silenced().filter(user=event.user, chat_id=event.payload.get('chat_id')).exists():
                 return False
         topic = event.topic()
         if topic is None:
@@ -3179,10 +3179,7 @@ class NotificationEvent(models.Model):
                 status=ChatMemberStatusChoice.ACTIVE,
             ).select_related('user')
         ]
-        muted_user_ids = set(ChatUserPreference.objects.filter(
-            chat=chat,
-            notifications_muted=True,
-        ).values_list('user_id', flat=True)) if chat.group else set()
+        muted_user_ids = set(ChatUserPreference.silenced().filter(chat=chat).values_list('user_id', flat=True))
         return [
             user for user in users
             if user.id != actor.id and not user.is_deleted and user.id not in muted_user_ids
@@ -3399,10 +3396,9 @@ class NotificationChannelCursor(models.Model):
                 state.chat_id: state
                 for state in ChatReadState.objects.filter(user=user, chat_id__in=chat_ids)
             }
-            muted_chat_ids = set(ChatUserPreference.objects.filter(
+            muted_chat_ids = set(ChatUserPreference.silenced().filter(
                 user=user,
                 chat_id__in=chat_ids,
-                notifications_muted=True,
             ).values_list('chat_id', flat=True))
 
             deliverable_events = []

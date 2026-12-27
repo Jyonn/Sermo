@@ -1558,6 +1558,19 @@ class ChatReadState(models.Model):
 
 
 class ChatUserPreference(models.Model):
+    folder = models.CharField(max_length=24, blank=True, default='')
+    priority = models.BooleanField(default=False)
+    archived = models.BooleanField(default=False)
+    snoozed_until = models.DateTimeField(null=True, blank=True)
+
+    def organizer(self):
+        return dict(folder=self.folder, priority=self.priority, archived=self.archived,
+                    snoozed_until=int(self.snoozed_until.timestamp()) if self.snoozed_until else 0)
+
+    @classmethod
+    def silenced(cls):
+        return cls.objects.filter(Q(notifications_muted=True) | Q(snoozed_until__gt=timezone.now()))
+
     chat = models.ForeignKey(Chat, on_delete=models.CASCADE, related_name='user_preferences', db_index=True)
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='chat_preferences', db_index=True)
     pinned = models.BooleanField(default=False)

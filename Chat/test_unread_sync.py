@@ -28,6 +28,26 @@ class ChatUnreadSyncTests(TestCase):
                 joined_at=timezone.now(),
             )
 
+    def test_organizer_scopes_and_uses_explicit_bulk_receipt_cursors(self):
+        import json
+        headers = dict(HTTP_AUTHORIZATION='Bearer '+auth.get_login_token(self.me)['auth'])
+
+        def change(action, value=None, ids=None, **extra):
+            return self.client.post('/chats/organizer',data=json.dumps(dict(
+                ids=ids or [self.chat.pk],action=action,value=value,**extra)),content_type='application/json',**headers)
+
+        self.assertIsNone(change('archived',True,ids=[self.chat.pk,99999]).json()['body'])
+        self.assertFalse(ChatUserPreference.objects.filter(user=self.me,archived=True).exists())
+        self.assertEqual(change('folder','Friends').status_code,200)
+        self.assertEqual(change('snoozed_until',60).status_code,200)
+        self.assertEqual(ChatUserPreference.silenced().get(user=self.me).folder,'Friends')
+        self.assertFalse(ChatUserPreference.silenced().filter(user=self.peer).exists())
+        self.assertEqual(change('snoozed_until',0).status_code,200)
+        self.assertFalse(ChatUserPreference.silenced().filter(user=self.me).exists())
+        first = Message.create(self.chat,self.peer,MessageTypeChoice.TEXT,'first')
+        Message.create(self.chat,self.peer,MessageTypeChoice.TEXT,'second')
+        self.assertEqual(change('read',through={str(self.chat.pk):first.pk}).json()['body']['items'][0]['unread_count'],1)
+
     def test_own_messages_never_count_as_unread(self):
         Message.create(self.chat, self.me, MessageTypeChoice.TEXT, 'sent by me')
 

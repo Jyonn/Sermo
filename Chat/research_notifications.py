@@ -169,7 +169,7 @@ def notify_research(project, actor, action, body, *, targets=None, previous_task
         return []
     if targets is not None:
         recipients.intersection_update(targets)
-    muted = set(ChatUserPreference.objects.filter(chat=project.chat, notifications_muted=True)
+    muted = set(ChatUserPreference.silenced().filter(chat=project.chat)
                 .values_list('user_id', flat=True))
     recipients.difference_update(muted)
     if actor:
@@ -208,7 +208,7 @@ def deliverable(event):
     if not NotificationEvent.objects.filter(pk=event.pk, is_read=False).exists():
         return False
     projects = active_projects(event.user).filter(pk=data['project_id'])
-    muted = ChatUserPreference.objects.filter(user_id=event.user_id, notifications_muted=True)
+    muted = ChatUserPreference.silenced().filter(user_id=event.user_id)
     projects = projects.exclude(chat_id__in=muted.values('chat_id'))
     action = data.get('action')
     if action == 'meeting':
