@@ -243,6 +243,25 @@ class SpaceActivity(models.Model):
         return self.claimed_at <= now and (self.ends_at is None or self.ends_at > now)
 
 
+class ClubFixture(models.Model):
+    run = models.ForeignKey(SpaceActivity, on_delete=models.CASCADE)
+    host = models.ForeignKey('User.User', on_delete=models.CASCADE)
+    starts_at = models.DateTimeField(db_index=True)
+    capacity = models.PositiveSmallIntegerField()
+    cancelled = models.BooleanField(default=False)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['host','starts_at'], name='activity_host_time')]
+
+
+class ClubReservation(models.Model):
+    fixture = models.ForeignKey(ClubFixture, related_name='reservations', on_delete=models.CASCADE)
+    user = models.ForeignKey('User.User', on_delete=models.CASCADE)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['fixture','user'], name='activity_reservation')]
+
+
 class UserActivityView(models.Model):
     space_activity = models.ForeignKey(SpaceActivity, on_delete=models.CASCADE, related_name='user_views')
     user = models.ForeignKey('User.User', on_delete=models.CASCADE, related_name='activity_views')

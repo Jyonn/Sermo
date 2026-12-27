@@ -1,3 +1,4 @@
+from Activity.club import ClubView
 from django.urls import path
 from Activity.views import FourPlayerView, GameLeaderboardView, LandlordLeaderboardView, LandlordView, NumberDuelView, RecordShopView
 from Activity.views import AdminActivityRerunView, ExplorerRewardClaimView
@@ -8,6 +9,7 @@ from Activity.views import AdminActivityClaimView, AdminActivityListView, Active
 
 
 urlpatterns = [
+    path('club/space', ClubView.as_view()),
     path('<slug:key>/explorer/rewards/<int:tier>/claim', ExplorerRewardClaimView.as_view(), name='annual explorer reward claim'),
     path('<slug:key>/duel', NumberDuelView.as_view(), name='number duel'),
     path('<slug:key>/quick-voice', GameQuickVoiceView.as_view(), name='game room quick voice'),
