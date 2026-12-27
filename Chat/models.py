@@ -1481,17 +1481,60 @@ class ChatReadState(models.Model):
     chat = models.ForeignKey(Chat, on_delete=models.CASCADE, db_index=True)
     user = models.ForeignKey(User, on_delete=models.CASCADE, db_index=True)
     last_read_at = models.DateTimeField(null=True, blank=True)
+    last_read_message_id = models.PositiveBigIntegerField(null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         unique_together = ('chat', 'user')
 
     @classmethod
-    def mark_read(cls, chat: Chat, user: User):
-        state, _created = cls.objects.get_or_create(chat=chat, user=user)
-        state.last_read_at = timezone.now()
-        state.save(update_fields=['last_read_at', 'updated_at'])
+    @transaction.atomic
+    def mark_read(cls, chat: Chat, user: User, through=None):
+        from Message.models import Message
+        from User.models import UserStateEvent, UserStateEventKindChoice
+        # Older clients and explicit "mark all" actions have no message cursor.
+        at = timezone.now()
+        if through is not None:
+            if not isinstance(through, int) or not 0 < through < 2**63:
+                raise ChatErrors.FORBIDDEN
+            message = Message.visible_for_user(chat, user).filter(pk=through).only(
+                'created_at', 'submission_visible_at').first()
+            if not message:
+                raise ChatErrors.FORBIDDEN
+            at = message.submission_visible_at or message.created_at
+        state, _ = cls.objects.select_for_update().get_or_create(chat=chat, user=user)
+        if state.covers(at, through):
+            return state
+        state.last_read_at = at
+        state.last_read_message_id = through
+        state.save(update_fields=['last_read_at', 'last_read_message_id', 'updated_at'])
+        UserStateEvent.emit(user, UserStateEventKindChoice.CHAT_READ, chat.pk)
         return state
+
+    def covers(self, at, message_id):
+        return self.last_read_at is not None and (
+            self.last_read_at > at or (self.last_read_at == at and (
+                self.last_read_message_id is None or
+                (message_id is not None and self.last_read_message_id >= message_id))))
+
+    def snapshot(self, chat, user):
+        return dict(chat_id=chat.pk, last_read_at=self.last_read_at.timestamp() if self.last_read_at else None,
+                    last_read_message_id=self.last_read_message_id, unread_count=self.unread_count(chat, user, self),
+                    has_unread_mention=chat.group and self.has_unread_mention(chat, user, self))
+
+    @classmethod
+    def _unread(cls, chat, user, state=None):
+        from Message.models import Message
+        state = state or cls.objects.filter(chat=chat, user=user).first()
+        rows = Message.visible_for_user(chat, user).exclude(user=user)
+        if not state or state.last_read_at is None:
+            return rows
+        rows = rows.alias(read_order=Coalesce('submission_visible_at', 'created_at')) if chat.submission else rows
+        column = 'read_order' if chat.submission else 'created_at'
+        after = Q(**{column + '__gt': state.last_read_at})
+        if state.last_read_message_id:
+            after |= Q(**{column: state.last_read_at}, pk__gt=state.last_read_message_id)
+        return rows.filter(after)
 
     @classmethod
     def get_last_read_at(cls, chat: Chat, user: User):
@@ -1499,31 +1542,18 @@ class ChatReadState(models.Model):
         return state.last_read_at if state else None
 
     @classmethod
-    def unread_count(cls, chat: Chat, user: User):
+    def unread_count(cls, chat: Chat, user: User, state=None):
         from Message.models import Message
-        last_read_at = cls.get_last_read_at(chat, user)
-        unread_messages = Message.chat_activity(Message.visible_for_user(chat, user).exclude(user=user))
-        if last_read_at is None:
-            return unread_messages.count()
-        if chat.submission:
-            return unread_messages.filter(
-                Q(submission_visible_at__gt=last_read_at)
-                | Q(submission_visible_at__isnull=True, created_at__gt=last_read_at)
-            ).count()
-        return unread_messages.filter(created_at__gt=last_read_at).count()
+        return Message.chat_activity(cls._unread(chat, user, state)).count()
 
     @classmethod
-    def has_unread_mention(cls, chat: Chat, user: User):
-        last_read_at = cls.get_last_read_at(chat, user)
-        from Message.models import Message
-        visible_message_ids = Message.visible_for_user(chat, user).values_list('id', flat=True)
+    def has_unread_mention(cls, chat: Chat, user: User, state=None):
+        visible_message_ids = cls._unread(chat, user, state).values_list('id', flat=True)
         mentions = ChatMessageMention.objects.filter(
             chat=chat,
             user=user,
             message_id__in=visible_message_ids,
         )
-        if last_read_at is not None:
-            mentions = mentions.filter(message__created_at__gt=last_read_at)
         return mentions.exists()
 
 

@@ -4,7 +4,9 @@ from django.utils import timezone
 from Chat.models import Chat, ChatMember, ChatMemberStatusChoice, ChatReadState, ChatTypeChoice, ChatUserPreference
 from Message.models import Message, MessageEvent, MessageTypeChoice
 from Space.models import Space
-from User.models import User
+from User.models import User, UserStateEvent
+from Chat.validators import ChatErrors
+from utils import auth
 
 
 class ChatUnreadSyncTests(TestCase):
@@ -31,6 +33,46 @@ class ChatUnreadSyncTests(TestCase):
 
         self.assertEqual(ChatReadState.unread_count(self.chat, self.me), 0)
         self.assertEqual(ChatReadState.unread_count(self.chat, self.peer), 1)
+
+    def test_read_cursor_stops_at_visible_message_and_cannot_go_backwards(self):
+        first = Message.create(self.chat, self.peer, MessageTypeChoice.TEXT, 'one')
+        second = Message.create(self.chat, self.peer, MessageTypeChoice.TEXT, 'two')
+        third = Message.create(self.chat, self.peer, MessageTypeChoice.TEXT, '@Me hi', mention_user_ids=[self.me.pk])
+        Message.objects.filter(pk=third.pk).update(created_at=second.created_at)
+        for cursor in [second.pk, first.pk, second.pk]:
+            state = ChatReadState.mark_read(self.chat, self.me, cursor)
+            self.assertEqual(state.last_read_message_id, second.pk)
+            self.assertEqual(state.last_read_at, second.created_at)
+            self.assertEqual(ChatReadState.unread_count(self.chat, self.me), 1)
+            self.assertTrue(ChatReadState.has_unread_mention(self.chat, self.me))
+        self.assertEqual(UserStateEvent.objects.filter(user=self.me, kind='chat.read').count(), 1)
+        self.assertFalse(UserStateEvent.objects.filter(user=self.peer, kind='chat.read').exists())
+        ChatReadState.mark_read(self.chat, self.me, third.pk)
+        self.assertEqual(ChatReadState.unread_count(self.chat, self.me), 0)
+        self.assertFalse(ChatReadState.has_unread_mention(self.chat, self.me))
+
+    def test_read_cursor_rejects_invisible_or_invalid_anchor(self):
+        message = Message.create(self.chat, self.peer, MessageTypeChoice.TEXT, 'private')
+        Message.objects.filter(pk=message.pk).update(is_deleted=True)
+        for cursor in [0, -1, 2**64, message.pk, message.pk + 1000]:
+            with self.assertRaises(type(ChatErrors.FORBIDDEN)):
+                ChatReadState.mark_read(self.chat, self.me, cursor)
+        self.assertFalse(ChatReadState.objects.filter(chat=self.chat, user=self.me).exists())
+
+    def test_read_endpoint_and_user_scoped_delta_preserve_later_messages(self):
+        first = Message.create(self.chat, self.peer, MessageTypeChoice.TEXT, 'first')
+        Message.create(self.chat, self.peer, MessageTypeChoice.TEXT, 'arrived during request')
+        headers = {'HTTP_AUTHORIZATION': 'Bearer ' + auth.get_login_token(self.me)['auth']}
+        response = self.client.post(f'/chats/read?chat_id={self.chat.pk}&through={first.pk}', **headers)
+        self.assertEqual(response.status_code, 200, response.content)
+        state = response.json()['body']
+        self.assertEqual(state['unread_count'], 1)
+        self.assertEqual(state['last_read_message_id'], first.pk)
+        delta = self.client.get('/users/me/state-events?after=0', **headers).json()['body']
+        self.assertEqual(delta['read_states'], [state])
+        self.assertTrue(any(event['kind'] == 'chat.read' for event in delta['events']))
+        ChatMember.objects.filter(chat=self.chat, user=self.me).delete()
+        self.assertFalse(self.client.get('/users/me/state-events?after=0', **headers).json()['body']['read_states'])
 
     def test_sync_returns_authoritative_read_state_across_devices(self):
         Message.create(self.chat, self.peer, MessageTypeChoice.TEXT, 'new message')

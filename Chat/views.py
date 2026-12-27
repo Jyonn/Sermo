@@ -32,10 +32,8 @@ class ChatListView(View):
             data['last_message'] = None
             data['last_chat_at'] = chat.created_at.timestamp()
         preference = ChatUserPreference.objects.filter(chat=chat, user=user).first()
-        data['unread_count'] = ChatReadState.unread_count(chat, user)
-        data['has_unread_mention'] = ChatReadState.has_unread_mention(chat, user) if chat.group else False
-        last_read_at = ChatReadState.get_last_read_at(chat, user)
-        data['last_read_at'] = last_read_at.timestamp() if last_read_at else None
+        read_state = ChatReadState.objects.filter(chat=chat, user=user).first() or ChatReadState()
+        data.update(read_state.snapshot(chat, user))
         data['pinned'] = bool(preference and preference.pinned)
         data['online_reminder_enabled'] = bool(preference and preference.online_reminder_enabled)
         data['statement_reminder_enabled'] = bool(preference and preference.statement_reminder_enabled)
@@ -430,8 +428,13 @@ class ChatReadView(View):
     @analyse.query(ChatParams.chat_id)
     @auth.require_chat_member()
     def post(self, request):
-        state = ChatReadState.mark_read(request.query.chat, request.user)
-        return dict(last_read_at=state.last_read_at.timestamp())
+        raw = request.GET.get('through')
+        try:
+            through = int(raw) if raw is not None else None
+        except ValueError:
+            raise ChatErrors.FORBIDDEN
+        state = ChatReadState.mark_read(request.query.chat, request.user, through)
+        return state.snapshot(request.query.chat, request.user)
 
 
 class ChatPreferenceView(View):

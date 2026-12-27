@@ -2903,6 +2903,7 @@ class UserGestureLockPreference(models.Model):
 
 
 class UserStateEventKindChoice(Choice):
+    CHAT_READ = 'chat.read'
     CHAT_SHORTCUTS_CHANGED = 'chat_shortcuts.changed'
     CHATS_CHANGED = 'chats.changed'
     FRIENDS_CHANGED = 'friends.changed'
@@ -3395,7 +3396,7 @@ class NotificationChannelCursor(models.Model):
             }
             chat_ids = {message.chat_id for message in messages.values()}
             read_at = {
-                state.chat_id: state.last_read_at
+                state.chat_id: state
                 for state in ChatReadState.objects.filter(user=user, chat_id__in=chat_ids)
             }
             muted_chat_ids = set(ChatUserPreference.objects.filter(
@@ -3412,8 +3413,8 @@ class NotificationChannelCursor(models.Model):
                     continue
                 if not NotificationTopicPreference.is_enabled_for_event(event, pref.channel):
                     continue
-                last_read_at = read_at.get(message.chat_id)
-                if last_read_at is not None and last_read_at >= message.created_at:
+                state = read_at.get(message.chat_id)
+                if state and state.covers(message.submission_visible_at or message.created_at, message.pk):
                     continue
                 if not Message.visible_for_user(message.chat, user).filter(id=message.id).exists():
                     continue

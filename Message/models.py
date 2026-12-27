@@ -2668,16 +2668,13 @@ class MessageEvent(models.Model):
             ).values_list('chat_id', flat=True)
         )
         read_states = {
-            state.chat_id: state.last_read_at
+            state.chat_id: state
             for state in ChatReadState.objects.filter(user=user, chat_id__in=affected_chats)
         }
         chat_states = [
             dict(
-                chat_id=chat_id,
-                unread_count=ChatReadState.unread_count(chat, user),
                 unread_badge_muted=chat_id in muted_badge_chat_ids,
-                has_unread_mention=ChatReadState.has_unread_mention(chat, user) if chat.group else False,
-                last_read_at=read_states[chat_id].timestamp() if read_states.get(chat_id) else None,
+                **(read_states.get(chat_id) or ChatReadState()).snapshot(chat, user),
             )
             for chat_id, chat in affected_chats.items()
         ]

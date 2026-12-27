@@ -597,7 +597,14 @@ class UserStateEventSyncView(View):
             .order_by('id')[:limit + 1]
         )
         events = rows[:limit]
+        from Chat.models import ChatReadState, ChatMemberStatusChoice
+        from User.models import UserStateEventKindChoice
+        read_ids = {event.resource_id for event in events if event.kind == UserStateEventKindChoice.CHAT_READ}
+        states = ChatReadState.objects.filter(
+            user=request.user, chat_id__in=read_ids, chat__chat_members__user=request.user,
+            chat__chat_members__status=ChatMemberStatusChoice.ACTIVE).select_related('chat')
         return dict(
+            read_states=[state.snapshot(state.chat, request.user) for state in states],
             events=[event.json() for event in events],
             next_after=events[-1].id if events else after,
             has_more=len(rows) > limit,
