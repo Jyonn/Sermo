@@ -28,12 +28,15 @@ def invitation_messages(user, since):
         chat__space=user.space,chat__is_deleted=False,is_deleted=False,created_at__gte=since,chat__purpose=ChatPurposeChoice.NORMAL,
         type__in=[Kind.SUBMISSION_INVITE,Kind.CHRONELLE_INVITE,Kind.WEATHER_CITY_REQUEST,Kind.ACTIVITY]).exclude(
         hidden_states__user=user).select_related('chat','user').order_by('-pk')[:300]
-    checked={}
+    grouped={}
     for message in messages:
-        chat=message.chat
-        if chat.pk not in checked:
-            checked[chat.pk]=chat.has_active_member(user)
-        if not checked[chat.pk] or not message.is_visible_to(user):
+        grouped.setdefault(message.chat,[]).append(message.pk)
+    visible=set()
+    for chat, ids in grouped.items():
+        if chat.has_active_member(user):
+            visible.update(Message.visible_for_user(chat,user).filter(pk__in=ids).values_list('pk',flat=True))
+    for message in messages:
+        if message.pk not in visible:
             continue
         try:
             ref=json.loads(message.content)
