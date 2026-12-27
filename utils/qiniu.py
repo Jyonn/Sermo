@@ -10,6 +10,7 @@ import uuid
 from urllib.parse import urlparse
 
 import requests
+from django.utils.crypto import salted_hmac
 from Config.models import Config, CI
 from Message.validators import MessageErrors
 from User.validators import UserErrors
@@ -223,6 +224,7 @@ def build_upload_token(
     expire_seconds: int = QINIU_TOKEN_EXPIRE_SECONDS,
     max_file_size: int = None,
     min_file_size: int = None,
+    insert_only: bool = False,
 ):
     access_key = _required_config(CI.QINIU_ACCESS_KEY)
     secret_key = _required_config(CI.QINIU_SECRET_KEY)
@@ -232,6 +234,8 @@ def build_upload_token(
         scope=f'{bucket}:{key}',
         deadline=int(time.time()) + expire_seconds,
     )
+    if insert_only:
+        policy['insertOnly'] = 1
     if max_file_size is not None:
         policy['fsizeLimit'] = int(max_file_size)
     if min_file_size is not None:
@@ -395,17 +399,31 @@ def validate_message_media_key(kind: str, key: str):
     return normalized_key
 
 
-def issue_message_upload(kind: str, file_name: str, content_type: str = None):
+def resume_message_key(kind, file_name, content_type, user_id, client_id, content_hash, size):
+    # A retry can only address the same immutable object. Never re-sign a
+    # caller-supplied key, including after the original permission expires.
+    if (kind not in ('video', 'file') or not user_id or not size
+            or not client_id or len(client_id) > 128 or not re.fullmatch('[a-f0-9]{64}', content_hash or '')):
+        return None
+    extension = _guess_extension_by_kind(kind, file_name, content_type)
+    material = json.dumps([user_id, client_id, kind, content_hash, int(size)])
+    name = salted_hmac('frienden.message.upload.v1', material, algorithm='sha256').hexdigest()[:32]
+    return validate_message_media_key(kind, f'{MESSAGE_MEDIA_PREFIX}/{kind}/{name}{extension}')
+
+
+def issue_message_upload(kind: str, file_name: str, content_type: str = None, *, resume_key=None):
     normalized_kind = (kind or '').strip().lower()
     if normalized_kind not in MESSAGE_MEDIA_MAX_FILE_SIZE:
         raise MessageErrors.MEDIA_KIND_INVALID
 
-    key = build_message_media_key(normalized_kind, file_name=file_name, content_type=content_type)
+    key = resume_key or build_message_media_key(normalized_kind, file_name=file_name, content_type=content_type)
     resource_uri = avatar_uri_for_key(key)
     return dict(
         kind=normalized_kind,
+        resumable=bool(resume_key),
         upload_token=build_upload_token(
             key,
+            insert_only=bool(resume_key),
             max_file_size=MESSAGE_MEDIA_MAX_FILE_SIZE[normalized_kind],
             min_file_size=MESSAGE_AUDIO_MIN_FILE_SIZE if normalized_kind == 'audio' else None,
         ),

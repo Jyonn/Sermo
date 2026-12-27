@@ -15,6 +15,7 @@ from Message.params import MessageParams
 from Message.models import MessageUserState
 from utils.content_safety import ContentSafetyScene, check_user_text
 from Message.validators import MessageErrors
+from utils.qiniu import resume_message_key
 from utils.qiniu import ShortAudioTranscriptionError, issue_message_upload, build_message_image_thumbnail_uri, build_message_video_thumbnail_uri, sign_private_download_url, avatar_uri_for_key, validate_message_media_key, validate_message_media_size
 from utils import auth
 from utils.auth import Request
@@ -423,6 +424,7 @@ class MessageUploadView(View):
         MessageParams.content_type,
         MessageParams.file_size,
         MessageParams.content_hash,
+        MessageParams.client_message_id,
     )
     def post(self, request: Request):
         request.user.space.require_message_composer_enabled()
@@ -456,6 +458,9 @@ class MessageUploadView(View):
             kind=request.json.kind,
             file_name=request.json.file_name,
             content_type=request.json.content_type,
+            resume_key=resume_message_key(request.json.kind, request.json.file_name, request.json.content_type,
+                                          request.user.id, request.json.client_message_id,
+                                          request.json.content_hash, request.json.file_size),
         )
 
 
