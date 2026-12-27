@@ -43,6 +43,21 @@ class ClubTests(TestCase):
         self.assertEqual(self.call(d)['fixtures'],[])
         self.assertIsNone(self.call(d,action='join',id=fid))
 
+    def test_ended_round_can_reopen_but_full_or_stale_tables_do_not_prompt(self):
+        from Activity.models import LandlordSeat
+        from Friendship.actions import invitation_rooms
+        table=LandlordTable.objects.create(run=self.game,code='K2234567',status='finished')
+        LandlordSeat.objects.create(table=table,user=self.team[0],position=0)
+        ref=dict(activity_key='landlord',room_code=table.code)
+        def status():
+            return dict(invitation_rooms(self.team[1],[ref])).get(('landlord',table.code))
+        self.assertEqual(status(),'open')
+        table.room_state={'bots':[{},{}]}
+        table.save()
+        self.assertIsNone(status())
+        LandlordTable.objects.filter(pk=table.pk).update(room_state=None,updated_at=timezone.now()-timedelta(minutes=3))
+        self.assertIsNone(status())
+
     def test_scores_private_history(self):
         table=LandlordTable.objects.create(run=self.game,code='K2234567')
         for player in [self.team[0],self.outside]:

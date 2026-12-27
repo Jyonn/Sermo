@@ -2,7 +2,7 @@
 import json
 from datetime import datetime, timedelta
 from django.db import transaction
-from django.db.models import Count, Sum, Prefetch
+from django.db.models import Count, Sum, Prefetch, Q
 from django.utils import timezone
 from django.views import View
 from Activity.game_leaderboard import ZONE, GameLeaderboardErrors as Errors, _results
@@ -112,7 +112,9 @@ class ClubView(View):
             user__is_deleted=False, user__space_id=user.space_id).order_by('pk')
         query = fixtures(user,now).select_related('host','run__campaign').prefetch_related(
             Prefetch('reservations',queryset=seats)).order_by('starts_at','pk')
-        items = [serialize(row,user) for row in query[:50] if row.run.is_active(now)]
+        first = list(query.values_list('pk',flat=True)[:50])
+        mine = ClubReservation.objects.filter(user=user).values('fixture_id')
+        items = [serialize(row,user) for row in query.filter(Q(pk__in=first)|Q(pk__in=mine)) if row.run.is_active(now)]
         return dict(current=playing_game(user.pk,now), fixtures=items)
 
     @auth.require_user

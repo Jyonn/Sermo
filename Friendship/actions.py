@@ -1,11 +1,12 @@
 """Read projections only; each response still goes through its owning feature."""
 import datetime
 import json
-from django.db.models import Q
+from django.db.models import Q, Prefetch
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from django.views import View
-from Activity.models import NumberDuel, LandlordTable, FourPlayerTable
+from Activity.models import NumberDuel, LandlordTable, FourPlayerTable, LandlordSeat, FourPlayerSeat, SpaceActivity
+from Activity.table_activity import waiting_members, joinable_tables, same_player, eligible, open_campaign_rooms, FOUR_PLAYER_MODES
 from Chat.models import ChatMember, ChatMemberStatusChoice as Member, ChatPurposeChoice, ChatTypeChoice, SubmissionInvite
 from Friendship.models import Friendship, FriendshipStatusChoice as Relation
 from Message.models import Message, MessageTypeChoice as Kind
@@ -23,6 +24,44 @@ def expired(value):
         return False
 
 
+ROOMS = ('landlord_room','table_room','number_duel_room')
+
+
+def invitation_rooms(user, refs):
+    from Activity.room_lifecycle import expired as offline
+    from Activity.four_player import _capacity
+    now = timezone.now()
+    keys = {ref.get('activity_key') for ref in refs if isinstance(ref.get('activity_key'),str)}
+    if not keys:
+        return
+    for run in SpaceActivity.objects.select_related('campaign').filter(
+            space=user.space,campaign__key__in=keys,campaign__enabled=True):
+        if not run.is_active(now):
+            continue
+        mode = run.campaign.config.get('mode')
+        if mode not in (*FOUR_PLAYER_MODES,'landlord','number_duel'):
+            continue
+        key = run.campaign.key
+        codes = {r.get('room_code') for r in refs if r.get('activity_key')==key and isinstance(r.get('room_code'),str)}
+        if mode=='number_duel':
+            query = open_campaign_rooms(NumberDuel.objects.filter(code__in=codes),run,now)
+            for room in query.filter(status='waiting',deadline__gt=now,guest=None).select_related('host'):
+                if offline(room,room.host_id,now) or not eligible(room.host,allow_verified_contact=True):
+                    continue
+                if room.host_id==user.pk:
+                    yield (key,room.code),'joined'
+                elif not same_player(room.host,user):
+                    yield (key,room.code),'open'
+            continue
+        table, seat, seats = (LandlordTable,LandlordSeat,3) if mode=='landlord' else (FourPlayerTable,FourPlayerSeat,_capacity(mode))
+        query = joinable_tables(table.objects.filter(code__in=codes),run,now)
+        for room in query.prefetch_related(Prefetch('seats',queryset=seat.objects.select_related('user'))):
+            if any(s.user_id==user.pk and not offline(room,user.pk,now) for s in room.seats.all()):
+                yield (key,room.code),'joined'
+            elif waiting_members(room,user,now,seats)[0]:
+                yield (key,room.code),'open'
+
+
 def invitation_messages(user, since):
     messages = Message.objects.filter(chat__chat_members__user=user, chat__chat_members__status=Member.ACTIVE,
         chat__space=user.space,chat__is_deleted=False,is_deleted=False,created_at__gte=since,chat__purpose=ChatPurposeChoice.NORMAL,
@@ -35,6 +74,7 @@ def invitation_messages(user, since):
     for chat, ids in grouped.items():
         if chat.has_active_member(user):
             visible.update(Message.visible_for_user(chat,user).filter(pk__in=ids).values_list('pk',flat=True))
+    refs={}
     for message in messages:
         if message.pk not in visible:
             continue
@@ -44,6 +84,12 @@ def invitation_messages(user, since):
             continue
         if not isinstance(ref,dict) or ref.get('response_to'):
             continue
+        refs[message.pk]=ref
+    rooms=dict(invitation_rooms(user,[ref for ref in refs.values() if ref.get('kind') in ROOMS]))
+    for message in messages:
+        if message.pk not in refs:
+            continue
+        ref=refs[message.pk]
         own=message.user_id==user.pk
         title=''
         if message.type==Kind.WEATHER_CITY_REQUEST:
@@ -68,15 +114,10 @@ def invitation_messages(user, since):
             elif status in ('pending','open') and expired(ref.get('end')):
                 status='expired'
         else:
-            table={'landlord_room':LandlordTable,'table_room':FourPlayerTable,'number_duel_room':NumberDuel}.get(ref.get('kind'))
-            if not table or not ref.get('room_code'):
+            if ref.get('kind') not in ROOMS or not ref.get('room_code'):
                 continue
             kind='game'
-            room=table.objects.filter(code=ref['room_code'],status='waiting').first()
-            status='expired' if not room else 'open'
-            if room and ((table is NumberDuel and user.pk in (room.host_id,room.guest_id))
-                         or (table is not NumberDuel and room.seats.filter(user=user).exists())):
-                status='joined'
+            status=rooms.get((str(ref.get('activity_key')),str(ref['room_code'])),'expired')
         yield dict(kind=kind,id=message.pk,chat=chat.pk,at=message.created_at.timestamp(),
                    who='' if message.is_anonymous else message.user.name,title=title,own=own,
                    status=status if status in ('pending','open','declined','expired','joined','accepted','shared','cancelled') else 'closed')

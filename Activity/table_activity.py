@@ -60,6 +60,16 @@ def joinable_tables(rows, run, now):
         status__in=BETWEEN_ROUNDS, updated_at__gt=now - timedelta(seconds=ROOM_WAIT))
 
 
+def waiting_members(table, viewer, now, capacity):
+    from Activity.room_lifecycle import expired
+    members = {seat.position: seat.user for seat in table.seats.all() if eligible(seat.user)
+               and not expired(table, seat.user_id, now)}
+    bots = len((table.room_state or {}).get('bots', []))
+    if len(members) + bots >= capacity or any(same_player(viewer, u) for u in members.values()):
+        return {}, bots
+    return members, bots
+
+
 def waiting_tables(model, seats, run, viewer, now, capacity, *, include_mode=False):
     available = (joinable_tables(model.objects, run, now)
                  .only('code', 'host_position', 'mode', 'room_state', 'updated_at')
@@ -67,13 +77,10 @@ def waiting_tables(model, seats, run, viewer, now, capacity, *, include_mode=Fal
                  .filter(seat_count__gt=0, seat_count__lt=capacity)
                  .prefetch_related(Prefetch('seats', queryset=seats.select_related('user').order_by('position')))
                  .order_by('-updated_at', '-pk')[:30])
-    from Activity.room_lifecycle import expired
     rooms = []
     for table in available:
-        members = {seat.position: seat.user for seat in table.seats.all() if eligible(seat.user)
-                   and not expired(table, seat.user_id, now)}
-        bots = len((table.room_state or {}).get('bots', []))
-        if not members or len(members) + bots >= capacity or any(same_player(viewer, u) for u in members.values()):
+        members, bots = waiting_members(table, viewer, now, capacity)
+        if not members:
             continue
         host = members.get(table.host_position, next(iter(members.values())))
         summary = dict(code=table.code, host=public_user(host, viewer), count=len(members) + bots)
