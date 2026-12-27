@@ -79,6 +79,7 @@ MIDDLEWARE = [
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
     'utils.middleware.GrowthAwardHeader',
+    'PlatformAdmin.operations.HealthMiddleware',
     'utils.middleware.ChatListCompression',
     'utils.middleware.APIPacker',
 ]

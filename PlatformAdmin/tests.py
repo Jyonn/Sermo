@@ -425,6 +425,8 @@ class PlatformAdminSecurityTests(TestCase):
         payload = MessageDeliveryView.as_view()(request, message_id=message.id)
 
         self.assertEqual(payload['message']['message_id'], message.id)
+        self.assertEqual(payload['trace']['members'], 0)
+        self.assertEqual(payload['trace']['events'], [])
         self.assertEqual(payload['recipients'], [])
         self.assertEqual(payload['totals']['deliveries'], 0)
         self.assertTrue(PlatformAuditLog.objects.filter(

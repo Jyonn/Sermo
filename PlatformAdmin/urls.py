@@ -4,6 +4,7 @@ from Sticker.series import StickerPackReviewView
 from Sticker.resources import ResourceAdminView, ResourceAdminAssetView, ResourceAdminUploadView
 from User.oauth_application_views import OAuthAdminApplicationsView
 from PlatformAdmin.debug_reports import DebugReportDetailView, DebugReportListView, DebugReportUploadView
+from PlatformAdmin.operations import OperationsView, ClientFaultView, ReleaseSwitchView
 from PlatformAdmin.activities import PlatformActivityView
 
 from PlatformAdmin.views import (
@@ -19,6 +20,9 @@ from AccessPolicy.views import (
 )
 
 urlpatterns = [
+    path('operations', OperationsView.as_view()),
+    path('operations/fault', ClientFaultView.as_view()),
+    path('operations/switches', ReleaseSwitchView.as_view()),
     path('activity-reruns', PlatformActivityView.as_view()),
     path('activity-reruns/<int:request_id>', PlatformActivityView.as_view()),
     path('members/<int:user_id>/birthday-letter', PlatformBirthdayLetterView.as_view()),

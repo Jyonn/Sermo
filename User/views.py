@@ -577,7 +577,8 @@ class NotificationEventView(View):
 class UserStateEventBaselineView(View):
     @auth.require_user
     def get(self, request: Request):
-        return dict(next_after=UserStateEvent.baseline(request.user))
+        from PlatformAdmin.operations import flags_for
+        return dict(next_after=UserStateEvent.baseline(request.user), features=flags_for(request.user))
 
 
 class UserStateEventSyncView(View):
@@ -603,7 +604,9 @@ class UserStateEventSyncView(View):
         states = ChatReadState.objects.filter(
             user=request.user, chat_id__in=read_ids, chat__chat_members__user=request.user,
             chat__chat_members__status=ChatMemberStatusChoice.ACTIVE).select_related('chat')
+        from PlatformAdmin.operations import flags_for
         return dict(
+            features=flags_for(request.user),
             read_states=[state.snapshot(state.chat, request.user) for state in states],
             events=[event.json() for event in events],
             next_after=events[-1].id if events else after,

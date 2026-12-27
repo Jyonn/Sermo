@@ -454,12 +454,16 @@ class MessageUploadView(View):
                     quota=MediaResource.quota_for(request.user),
                 )
             MediaResource.require_capacity(request.user, request.json.file_size)
+        from PlatformAdmin.operations import flags_for
+        resume_id = request.json.client_message_id
+        if resume_id and not flags_for(request.user)['resumable']:
+            resume_id = None
         return issue_message_upload(
             kind=request.json.kind,
             file_name=request.json.file_name,
             content_type=request.json.content_type,
             resume_key=resume_message_key(request.json.kind, request.json.file_name, request.json.content_type,
-                                          request.user.id, request.json.client_message_id,
+                                          request.user.id, resume_id,
                                           request.json.content_hash, request.json.file_size),
         )
 

@@ -1,4 +1,5 @@
 import datetime
+import hashlib
 import json
 import secrets
 from urllib.parse import quote
@@ -564,7 +565,18 @@ class MessageDeliveryView(View):
                 event_created_at=event.created_at.timestamp(),
                 deliveries=deliveries,
             ))
+        from Chat.models import ChatReadState
+        members = ChatMember.objects.filter(chat=message.chat, status=ChatMemberStatusChoice.ACTIVE).exclude(user_id=message.user_id)
+        readers = ChatReadState.objects.filter(chat=message.chat, user_id__in=members.values('user_id'))
         return dict(
+            trace=dict(
+                accepted_at=message.created_at.timestamp(),
+                client_reference=hashlib.sha256(message.client_message_id.encode()).hexdigest()[:12] if message.client_message_id else None,
+                events=[dict(id=row.pk, event=row.get_type_display(), at=row.created_at.timestamp())
+                        for row in message.sync_events.order_by('id')[:100]],
+                members=members.count(),
+                read_cursors=sum(row.covers(message.submission_visible_at or message.created_at, message.pk) for row in readers),
+            ),
             message=dict(
                 message_id=message.id,
                 chat_id=message.chat_id,

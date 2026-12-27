@@ -8,6 +8,21 @@ from django.db import transaction
 from django.utils import timezone
 
 
+class OperationsBatch(models.Model):
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    kind = models.CharField(max_length=12)
+    metrics = models.JSONField()
+
+
+class ReleaseSwitch(models.Model):
+    key = models.CharField(max_length=48, unique=True)
+    enabled = models.BooleanField(default=True)
+    percent = models.PositiveSmallIntegerField(default=100)
+    spaces = models.JSONField(default=list)
+    revision = models.PositiveIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
 class FrontendRelease(models.Model):
     version = models.CharField(max_length=32, unique=True)
     notes = models.JSONField()
