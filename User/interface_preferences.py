@@ -40,7 +40,7 @@ def valid_setting(key, value):
         return isinstance(value, str) and value in CHOICES[key]
     if key in ('christmas_background_override', 'share_home_weather', 'show_game_status', 'show_music_status'):
         return isinstance(value, bool)
-    if key in ('offline_display_seen', 'annual_letter_2026_seen', 'invisible_hours_seen'):
+    if key in ('offline_display_seen', 'annual_letter_2026_seen', 'invisible_hours_seen', 'skip_invisible_exit_confirm'):
         return value is True
     if key == 'liquid_glass_birthday_token':
         return value is None or (
@@ -92,6 +92,10 @@ class InterfacePreferencesView(View):
             if operation not in ('patch', 'migrate') or not isinstance(changes, dict) or not changes:
                 raise ValueError()
             if 'invisible_hours_seen' in changes and (operation != 'patch' or changes.get('presence_mode') != 'invisible'):
+                raise ValueError()
+            if 'skip_invisible_exit_confirm' in changes and (
+                operation != 'patch' or changes.get('presence_mode') not in ('online', 'busy', 'auto')
+            ):
                 raise ValueError()
             normalize_liquid_glass_material(changes)
             if not all(valid_setting(key, value) for key, value in changes.items()):

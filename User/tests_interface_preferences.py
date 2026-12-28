@@ -247,6 +247,30 @@ class InterfacePreferencesTests(TestCase):
             self.assertNotIn('invisible_hours_seen', other['values'])
             self.assertEqual(other['invisible']['remaining_seconds'], 86400)
 
+    def test_invisible_exit_reminder_is_per_account_and_saved_with_successful_switch(self):
+        key = 'skip_invisible_exit_confirm'
+        start = datetime(2026, 12, 28, 10, tzinfo=ZoneInfo('Asia/Shanghai'))
+        with patch('django.utils.timezone.now', return_value=start):
+            self.assertEqual(self.save({key: True}).status_code, 400)
+            self.assertEqual(self.save({key: True, 'presence_mode': 'invisible'}).status_code, 400)
+            self.assertEqual(self.save({key: 'true', 'presence_mode': 'online'}).status_code, 400)
+            self.save({'presence_mode': 'invisible'})
+            self.assertEqual(self.save({key: True, 'presence_mode': 'auto'}).status_code, 409)
+            plain = self.save({'presence_mode': 'busy'}).json()['body']
+            self.assertNotIn(key, plain['values'])
+            self.assertEqual(plain['invisible']['remaining_seconds'], 22*3600)
+            self.save({'presence_mode': 'invisible'})
+            result = self.save({'presence_mode': 'online', key: True}).json()['body']
+            self.assertEqual(result['invisible']['remaining_seconds'], 20*3600)
+            other_device = self.client.get(self.url, **self.headers_for(self.member)).json()['body']
+            self.assertTrue(other_device['values'][key])
+            other_user = self.client.get(self.url, **self.headers_for(self.other_member)).json()['body']
+            self.assertNotIn(key, other_user['values'])
+            self.save({'presence_mode': 'invisible'})
+            switched = self.save({'presence_mode': 'busy'}).json()['body']
+            self.assertEqual(switched['invisible']['remaining_seconds'], 18*3600)
+            self.assertTrue(switched['values'][key])
+
     def test_last_hour_exits_without_debt_and_failed_entry_is_atomic(self):
         start = datetime(2026, 12, 28, tzinfo=ZoneInfo('Asia/Shanghai'))
         with patch('django.utils.timezone.now', return_value=start) as clock:
