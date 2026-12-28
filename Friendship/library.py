@@ -11,7 +11,7 @@ from django.views import View
 from Chat.models import Chat, ChatTypeChoice, ChatMemberStatusChoice, ChatPurposeChoice
 from Friendship.models import Friendship, SavedReference, SharedMemory, PrivateContact
 from Friendship.validators import FriendshipErrors
-from Message.models import Message, MessageTypeChoice as Kind
+from Message.models import LinkPreview, LinkPreviewStatusChoice, Message, MessageTypeChoice as Kind
 from PlatformAdmin.operations import require_feature
 from Square.models import Statement
 from utils import auth
@@ -187,15 +187,75 @@ def memory(row, user):
                 done=row.done,mine=user.pk==row.author_id)
 
 
+def music_summary(content):
+    """Read share metadata without resolving URLs or starting preview jobs."""
+    match = LinkPreview.URL_RE.search(content)
+    url = match.group().rstrip(LinkPreview.TRAILING_PUNCTUATION) if match else ''
+    try:
+        song = LinkPreview._netease_song_id_from_url(url)
+    except ValueError:
+        song = None
+    key = f'https://y.music.163.com/m/song?id={song}' if song else url.split('#', 1)[0]
+    label = re.search(r'分享([^《\n]{1,100}?)的单曲《([^》\n]{1,150})》', content)
+    return LinkPreview.hash_url(key), (label[2], label[1]) if label else ('', '')
+
+
+def moment_page(request, category, subset, limit):
+    if category == 'photo':
+        subset = subset.select_related('media_resource__asset')
+    items = list(subset.order_by('-created_at', '-pk')[:limit+1])
+    summaries = {}
+    previews = {}
+    if category == 'music':
+        summaries = {m.pk: music_summary(m.content) for m in items[:limit]}
+        previews = {p.url_hash: p for p in LinkPreview.objects.filter(
+            url_hash__in=[key for key, _ in summaries.values()], status=LinkPreviewStatusChoice.READY
+        ).only('url_hash', 'provider_data', 'title', 'image_url')}
+    moments = []
+    for item in items[:limit]:
+        row = dict(id=item.pk, category=category, at=item.created_at.timestamp(), text='', thumbnail='')
+        if category == 'photo':
+            row['video'] = item.type == Kind.VIDEO
+            if item.media_resource_id:
+                row['thumbnail'] = item.media_blob_uri(request, thumbnail=True)
+        elif category == 'place':
+            try:
+                location = json.loads(item.content)
+            except (ValueError, TypeError):
+                location = {}
+            if isinstance(location, dict) and isinstance(location.get('address'), str):
+                row['text'] = location['address'].strip()[:500]
+        else:
+            key, (title, artist) = summaries[item.pk]
+            preview = previews.get(key)
+            if preview:
+                info = preview.provider_data if isinstance(preview.provider_data, dict) else {}
+                title = info.get('title') or title or preview.title
+                artists = info.get('artists')
+                if isinstance(artists, list):
+                    artist = ' / '.join(a for a in artists if isinstance(a, str)) or artist
+                cover = info.get('cover_url') or preview.image_url
+                if isinstance(cover, str) and cover.startswith('https://'):
+                    row['thumbnail'] = cover
+            for field, value in [('text', title), ('artist', artist)]:
+                row[field] = value.strip()[:200] if isinstance(value, str) and not LinkPreview.URL_RE.search(value) else ''
+        moments.append(row)
+    return moments, len(items) > limit
+
+
 class TogetherView(View):
     @auth.require_user
     def get(self, request, peer_id):
         user = request.user
         relation = pair(user,peer_id)
         since = relation.responded_at or relation.created_at
-        shared = SharedMemory.objects.filter(friendship=relation,created_at__gte=since)
-        result = dict(since=since.timestamp(),entries=[memory(item,user) for item in shared.order_by('done','day','-pk')],
-                      chat=None,counts={},moments=[])
+        paging = 'category' in request.GET
+        if paging:
+            result = dict(moments=[], more=False)
+        else:
+            shared = SharedMemory.objects.filter(friendship=relation, created_at__gte=since)
+            result = dict(since=since.timestamp(), entries=[memory(item, user) for item in shared.order_by('done','day','-pk')],
+                          chat=None, counts={}, moments=[])
         if not user.space.chat_enabled:
             return result
         def active(uid):
@@ -207,20 +267,36 @@ class TogetherView(View):
         # A timeline is viewer-specific. Only shared notes are written back.
         rows = Message.visible_for_user(chat,user).filter(created_at__gte=since,is_anonymous=False).exclude(
             type__in=[Kind.FLASH_IMAGE,Kind.SYSTEM,Kind.VOICE_CALL])
+        categories = {
+            'photo': rows.filter(type__in=[Kind.IMAGE, Kind.VIDEO]),
+            'place': rows.filter(type=Kind.LOCATION),
+            'music': rows.filter(type=Kind.TEXT).filter(
+                Q(content__icontains='music.163.com') | Q(content__icontains='y.qq.com') |
+                Q(content__icontains='pocklo.') | Q(content__icontains='163cn.tv/')),
+        }
+        if paging:
+            category = request.GET['category']
+            raw = request.GET.get('before', '')
+            if category not in categories or not re.fullmatch('[0-9]{1,18}', raw):
+                raise FriendshipErrors.INVALID_TARGET
+            subset = categories[category]
+            cursor = subset.filter(pk=int(raw)).only('pk', 'created_at').first()
+            if not cursor:
+                raise FriendshipErrors.INVALID_TARGET
+            older = subset.filter(Q(created_at__lt=cursor.created_at) |
+                                  Q(created_at=cursor.created_at, pk__lt=cursor.pk))
+            moments, more = moment_page(request, category, older, 24)
+            return dict(moments=moments, more=more)
         stats = rows.aggregate(count=Count('pk'),first=Min('created_at'),last=Max('created_at'))
         if stats['first']:
             result.update(first=stats['first'].timestamp(),last=stats['last'].timestamp(),
                           first_id=rows.order_by('created_at','pk').values_list('pk',flat=True).first())
         result.update(chat=chat.pk,count=stats['count'])
-        for category,subset in [('photo',rows.filter(type__in=[Kind.IMAGE,Kind.VIDEO])),
-                                ('place',rows.filter(type=Kind.LOCATION)),
-                                ('music',rows.filter(type=Kind.TEXT).filter(Q(content__icontains='music.163.com')|
-                                   Q(content__icontains='y.qq.com')|Q(content__icontains='pocklo.')))]:
+        for category, subset in categories.items():
             result['counts'][category] = subset.count()
-            for item in subset.select_related('media_resource__asset').order_by('-created_at','-pk')[:12]:
-                result['moments'].append(dict(id=item.pk,category=category,at=item.created_at.timestamp(),
-                    thumbnail=item.media_blob_uri(request,thumbnail=True) if category=='photo' and item.media_resource_id else '',
-                    text=item.readable_text()[:120] if category=='music' else ''))
+            if result['counts'][category]:
+                moments, _ = moment_page(request, category, subset, 12)
+                result['moments'].extend(moments)
         return result
 
     @auth.require_user
