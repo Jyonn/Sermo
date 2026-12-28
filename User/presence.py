@@ -8,23 +8,20 @@ from django.views import View
 
 from utils import auth
 
-INVISIBLE_LIMIT = 2
-INVISIBLE_DURATION = timedelta(hours=12).total_seconds()
+INVISIBLE_WEEKLY_SECONDS = 24 * 3600
+INVISIBLE_EXIT_SECONDS = 2 * 3600
 BEIJING = ZoneInfo('Asia/Shanghai')
 
 
-def invisible_starts(preferences):
-    if '_invisible_starts' in preferences:
-        return preferences['_invisible_starts']
-    legacy_heartbeat = preferences.get('_invisible_heartbeat')
-    return [legacy_heartbeat] if preferences.get('presence_mode') == 'invisible' and legacy_heartbeat is not None else []
-
-
 def invisible_until(preferences):
-    starts = invisible_starts(preferences)
-    if preferences.get('presence_mode') == 'invisible' and starts:
-        return starts[-1] + INVISIBLE_DURATION
-    return 0
+    if preferences.get('presence_mode') != 'invisible':
+        return 0
+    if '_invisible_until' in preferences:
+        return preferences['_invisible_until']
+    # Keep the promised deadline of an existing pre-upgrade session.
+    starts = preferences.get('_invisible_starts')
+    start = starts[-1] if starts else preferences.get('_invisible_heartbeat')
+    return start + 12 * 3600 if start else 0
 
 
 def effective_presence_mode(preferences, now):
@@ -33,17 +30,52 @@ def effective_presence_mode(preferences, now):
 
 
 def invisible_quota(preferences, now):
-    local_midnight = now.astimezone(BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
-    week_start = local_midnight - timedelta(days=local_midnight.weekday())
-    starts_at = week_start.timestamp()
-    resets_at = (week_start + timedelta(days=7)).timestamp()
-    used = sum(starts_at <= started < resets_at for started in invisible_starts(preferences))
-    expires_at = invisible_until(preferences)
+    midnight = now.astimezone(BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
+    week = midnight - timedelta(days=midnight.weekday())
+    start = week.timestamp()
+    stamp = now.timestamp()
+    deadline = invisible_until(preferences)
+    used = preferences.get('_invisible_used', 0) if preferences.get('_invisible_week') == start else 0
+    if deadline:
+        # Include elapsed time even if no request arrived when the timer expired.
+        since = preferences.get('_invisible_since')
+        if since is None and deadline > stamp:
+            since = deadline - 12 * 3600
+        if since is not None:
+            used += max(0, min(stamp, deadline) - max(start, since))
     return {
-        'remaining': max(0, INVISIBLE_LIMIT - used),
-        'resets_at': resets_at,
-        'expires_at': expires_at if expires_at > now.timestamp() else None,
+        'weekly_seconds': INVISIBLE_WEEKLY_SECONDS,
+        'exit_cost_seconds': INVISIBLE_EXIT_SECONDS,
+        'remaining_seconds': max(0, INVISIBLE_WEEKLY_SECONDS - used),
+        'resets_at': (week + timedelta(days=7)).timestamp(),
+        'expires_at': deadline if deadline > stamp else None,
     }
+
+
+def change_invisibility(saved, updated, now, last_heartbeat):
+    """Settle only a real transition, under the caller's user row lock."""
+    entering = updated.get('presence_mode') == 'invisible'
+    if not entering and saved.get('presence_mode') != 'invisible':
+        return True
+    quota = invisible_quota(saved, now)
+    remaining = quota['remaining_seconds']
+    if entering and remaining <= 0:
+        return False
+    if not entering and quota['expires_at'] is not None:
+        remaining = max(0, remaining - quota['exit_cost_seconds'])
+    for key in ('_invisible_starts', '_invisible_heartbeat', '_invisible_until', '_invisible_since'):
+        updated.pop(key, None)
+    updated['_invisible_week'] = quota['resets_at'] - 7 * 86400
+    updated['_invisible_used'] = quota['weekly_seconds'] - remaining
+    if entering:
+        stamp = now.timestamp()
+        deadline = stamp + remaining
+        # A session still active at the weekly reset draws from the new week.
+        if deadline > quota['resets_at']:
+            deadline = quota['resets_at'] + quota['weekly_seconds']
+        updated.update(_invisible_since=stamp, _invisible_until=deadline,
+                       _invisible_heartbeat=min(last_heartbeat, now).timestamp())
+    return True
 
 
 def automatic_busy_until(preferences, now):

@@ -9,7 +9,7 @@ from django.views import View
 
 from User.models import ListeningPresence, User
 from User.presence import (
-    INVISIBLE_LIMIT, automatic_busy_until, chronelle_bound, effective_presence_mode, invisible_quota, invisible_starts,
+    automatic_busy_until, change_invisibility, chronelle_bound, effective_presence_mode, invisible_quota,
 )
 from utils import auth
 
@@ -40,7 +40,7 @@ def valid_setting(key, value):
         return isinstance(value, str) and value in CHOICES[key]
     if key in ('christmas_background_override', 'share_home_weather', 'show_game_status', 'show_music_status'):
         return isinstance(value, bool)
-    if key in ('offline_display_seen', 'annual_letter_2026_seen'):
+    if key in ('offline_display_seen', 'annual_letter_2026_seen', 'invisible_hours_seen'):
         return value is True
     if key == 'liquid_glass_birthday_token':
         return value is None or (
@@ -91,6 +91,8 @@ class InterfacePreferencesView(View):
             operation, changes = next(iter(payload.items()))
             if operation not in ('patch', 'migrate') or not isinstance(changes, dict) or not changes:
                 raise ValueError()
+            if 'invisible_hours_seen' in changes and (operation != 'patch' or changes.get('presence_mode') != 'invisible'):
+                raise ValueError()
             normalize_liquid_glass_material(changes)
             if not all(valid_setting(key, value) for key, value in changes.items()):
                 raise ValueError()
@@ -106,11 +108,9 @@ class InterfacePreferencesView(View):
             updated = dict(saved)
             normalize_liquid_glass_material(updated)
             previous_mode = effective_presence_mode(saved, now)
-            if saved.get('presence_mode') == 'invisible':
-                updated.setdefault('_invisible_starts', invisible_starts(saved))
-                if previous_mode == 'online':
-                    updated['presence_mode'] = 'online'
-                    updated.pop('_invisible_heartbeat', None)
+            expired = saved.get('presence_mode') == 'invisible' and previous_mode == 'online'
+            if expired:
+                updated['presence_mode'] = 'online'
             for key, value in changes.items():
                 if key == 'seen_theme_tokens':
                     updated[key] = list(dict.fromkeys([*saved.get(key, []), *value]))[-MAX_SEEN:]
@@ -119,15 +119,11 @@ class InterfacePreferencesView(View):
                         updated.pop(key, None)
                     else:
                         updated[key] = value
-            if updated.get('presence_mode', 'online') != previous_mode:
+            if expired or updated.get('presence_mode', 'online') != previous_mode:
                 updated.pop('_presence_refresh_at', None)
                 updated.pop('_chronelle_busy_until', None)
-                updated.pop('_invisible_heartbeat', None)
-                if updated.get('presence_mode') == 'invisible':
-                    if not invisible_quota(saved, now)['remaining']:
-                        return JsonResponse({'identifier': 'PRESENCE@WEEKLY_LIMIT'}, status=429)
-                    updated['_invisible_starts'] = [*invisible_starts(saved), now.timestamp()][-INVISIBLE_LIMIT:]
-                    updated['_invisible_heartbeat'] = min(user.last_heartbeat, now).timestamp()
+                if not change_invisibility(saved, updated, now, user.last_heartbeat):
+                    return JsonResponse({'identifier': 'PRESENCE@WEEKLY_LIMIT'}, status=429)
             if updated != saved:
                 updated['revision'] = saved.get('revision', 0) + 1
                 user.interface_preferences = updated

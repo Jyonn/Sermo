@@ -31,7 +31,7 @@ class InterfacePreferencesTests(TestCase):
         body = result.json()['body']
         self.assertEqual(body['values'], {})
         self.assertEqual(body['revision'], 0)
-        self.assertEqual(body['invisible']['remaining'], 2)
+        self.assertEqual(body['invisible']['remaining_seconds'], 86400)
         self.assertIn('no-store', result['Cache-Control'])
         self.member.refresh_from_db()
         self.assertIsNone(self.member.interface_preferences)
@@ -219,56 +219,96 @@ class InterfacePreferencesTests(TestCase):
     def test_auto_presence_requires_chronelle_binding(self):
         self.assertEqual(self.save({'presence_mode': 'auto'}).status_code, 409)
 
-    def test_invisible_openings_are_limited_and_repeat_selection_keeps_original_deadline(self):
-        start = datetime(2026, 11, 29, 21, tzinfo=ZoneInfo('Asia/Shanghai'))
+    @patch('User.interface_preferences.chronelle_bound', return_value=True)
+    def test_elapsed_time_and_each_manual_exit_are_charged_once(self, bound):
+        start = datetime(2026, 12, 28, 10, tzinfo=ZoneInfo('Asia/Shanghai'))
         with patch('django.utils.timezone.now', return_value=start) as clock:
-            first = self.save({'presence_mode': 'invisible'}).json()['body']
-            self.assertEqual(first['invisible']['remaining'], 1)
-            self.assertEqual(first['invisible']['expires_at'], (start + timedelta(hours=12)).timestamp())
-            clock.return_value = start + timedelta(hours=1)
-            self.assertEqual(self.save({'presence_mode': 'invisible'}).json()['body'], first)
-            self.save({'presence_mode': 'online'})
-            second = self.save({'presence_mode': 'invisible'}).json()['body']
-            self.assertEqual(second['invisible']['remaining'], 0)
-            self.save({'presence_mode': 'busy'})
-            blocked = self.save({'presence_mode': 'invisible', 'appearance': 'dark'})
+            self.assertEqual(self.save({'invisible_hours_seen': True}).status_code, 400)
+            left = 86400
+            for target in ('busy', 'auto', 'online'):
+                entered = self.save({'presence_mode': 'invisible', 'invisible_hours_seen': True}).json()['body']
+                self.assertEqual(entered['invisible']['remaining_seconds'], left)
+                self.assertEqual(entered['invisible']['expires_at'], clock.return_value.timestamp()+left)
+                clock.return_value += timedelta(minutes=30)
+                repeat = self.save({'presence_mode': 'invisible'}).json()['body']
+                self.assertEqual(repeat['invisible']['expires_at'], entered['invisible']['expires_at'])
+                self.assertEqual(repeat['invisible']['remaining_seconds'], left-1800)
+                self.save({'appearance': 'dark'})
+                left -= 1800 + 7200
+                for _ in range(2):
+                    result = self.save({'presence_mode': target}).json()['body']
+                    self.assertEqual(result['invisible']['remaining_seconds'], left)
+                    self.assertIsNone(result['invisible']['expires_at'])
+                clock.return_value += timedelta(minutes=10)
+            another_device = self.client.get(self.url, **self.headers_for(self.member)).json()['body']
+            self.assertTrue(another_device['values']['invisible_hours_seen'])
+            self.assertEqual(another_device['invisible']['remaining_seconds'], left)
+            other = self.client.get(self.url, **self.headers_for(self.other_member)).json()['body']
+            self.assertNotIn('invisible_hours_seen', other['values'])
+            self.assertEqual(other['invisible']['remaining_seconds'], 86400)
+
+    def test_last_hour_exits_without_debt_and_failed_entry_is_atomic(self):
+        start = datetime(2026, 12, 28, tzinfo=ZoneInfo('Asia/Shanghai'))
+        with patch('django.utils.timezone.now', return_value=start) as clock:
+            self.save({'presence_mode': 'invisible'})
+            clock.return_value += timedelta(hours=23)
+            exited = self.save({'presence_mode': 'busy'}).json()['body']
+            self.assertEqual(exited['invisible']['remaining_seconds'], 0)
+            blocked = self.save({'presence_mode': 'invisible', 'invisible_hours_seen': True, 'appearance': 'dark'})
             self.assertEqual(blocked.status_code, 429)
             self.assertEqual(blocked.json()['identifier'], 'PRESENCE@WEEKLY_LIMIT')
             self.assertEqual(self.client.get(self.url, **self.headers).json()['body']['values'], {'presence_mode': 'busy'})
-            clock.return_value = datetime(2026, 11, 30, tzinfo=start.tzinfo)
-            self.assertEqual(second['invisible']['resets_at'], clock.return_value.timestamp())
-            self.assertEqual(self.save({'presence_mode': 'invisible'}).json()['body']['invisible']['remaining'], 1)
+            clock.return_value += timedelta(hours=1+6*24)
+            self.assertEqual(exited['invisible']['resets_at'], clock.return_value.timestamp())
+            self.assertEqual(self.save({'presence_mode': 'invisible'}).json()['body']['invisible']['remaining_seconds'], 86400)
 
     @patch('Chat.models.ChatUserPreference.emit_peer_online_events')
-    def test_invisible_mode_survives_week_reset_and_expires_after_twelve_hours(self, emit_online):
+    def test_session_renews_at_week_reset_and_naturally_expires(self, emit_online):
         start = datetime(2026, 11, 29, 23, 30, tzinfo=ZoneInfo('Asia/Shanghai'))
         with patch('django.utils.timezone.now', return_value=start) as clock:
-            self.save({'presence_mode': 'invisible'})
-            clock.return_value = start + timedelta(hours=12) - timedelta(seconds=1)
+            session = self.save({'presence_mode': 'invisible'}).json()['body']['invisible']
+            self.assertEqual(session['expires_at'], session['resets_at']+86400)
+            clock.return_value = start + timedelta(minutes=30)
+            self.assertEqual(self.client.get(self.url, **self.headers).json()['body']['invisible']['remaining_seconds'], 86400)
+            clock.return_value += timedelta(seconds=86399)
             self.member.heartbeat()
             self.member.refresh_from_db()
-            visible_before = self.client.get(self.url, **self.headers).json()['body']
-            self.assertEqual(visible_before['values']['presence_mode'], 'invisible')
-            self.assertEqual(visible_before['invisible']['remaining'], 2)
+            before = self.client.get(self.url, **self.headers).json()['body']
+            self.assertEqual(before['values']['presence_mode'], 'invisible')
+            self.assertEqual(before['invisible']['remaining_seconds'], 1)
             self.assertFalse(self.member.json_friend(self.other_member)['is_alive'])
             emit_online.assert_not_called()
-
-            clock.return_value = start + timedelta(hours=12)
-            visible_after = self.client.get(self.url, **self.headers).json()['body']
-            self.assertEqual(visible_after['values']['presence_mode'], 'online')
-            self.assertIsNone(visible_after['invisible']['expires_at'])
+            clock.return_value += timedelta(seconds=1)
+            after = self.client.get(self.url, **self.headers).json()['body']
+            self.assertEqual(after['values']['presence_mode'], 'online')
+            self.assertIsNone(after['invisible']['expires_at'])
             self.assertTrue(self.member.json_friend(self.other_member)['is_alive'])
-            self.assertEqual(self.save({'presence_mode': 'invisible'}).json()['body']['invisible']['remaining'], 1)
+            self.assertEqual(self.save({'presence_mode': 'invisible'}).status_code, 429)
+            self.save({'appearance': 'dark'})
+            self.assertEqual(self.save({'presence_mode': 'invisible'}).status_code, 429)
 
-    def test_existing_invisible_mode_uses_saved_heartbeat_and_keeps_the_opening(self):
-        now = datetime(2026, 11, 29, 23, 45, tzinfo=ZoneInfo('Asia/Shanghai'))
+    def test_exit_after_reset_charges_only_new_week_elapsed_and_exit(self):
+        start = datetime(2026, 11, 29, 23, tzinfo=ZoneInfo('Asia/Shanghai'))
+        with patch('django.utils.timezone.now', return_value=start) as clock:
+            self.save({'presence_mode': 'invisible'})
+            clock.return_value += timedelta(hours=2)
+            quota = self.save({'presence_mode': 'online'}).json()['body']['invisible']
+            self.assertEqual(quota['remaining_seconds'], 21*3600)
+
+    def test_legacy_deadline_and_no_retroactive_session_charges(self):
+        now = datetime(2026, 11, 26, 12, tzinfo=ZoneInfo('Asia/Shanghai'))
         last_seen = now - timedelta(minutes=20)
-        User.objects.filter(pk=self.member.pk).update(interface_preferences={
-            'presence_mode': 'invisible', '_invisible_heartbeat': last_seen.timestamp(),
-        })
         with patch('django.utils.timezone.now', return_value=now):
-            snapshot = self.client.get(self.url, **self.headers).json()['body']
-            self.assertEqual(snapshot['invisible']['expires_at'], (last_seen + timedelta(hours=12)).timestamp())
-            self.assertEqual(snapshot['invisible']['remaining'], 1)
+            User.objects.filter(pk=self.member.pk).update(interface_preferences={
+                'presence_mode': 'invisible', '_invisible_heartbeat': last_seen.timestamp(),
+            })
+            state = self.client.get(self.url, **self.headers).json()['body']
+            self.assertEqual(state['invisible']['expires_at'], (last_seen + timedelta(hours=12)).timestamp())
+            self.assertEqual(state['invisible']['remaining_seconds'], 86400-1200)
             self.save({'presence_mode': 'online'})
-            self.assertEqual(self.save({'presence_mode': 'invisible'}).json()['body']['invisible']['remaining'], 0)
+            self.assertEqual(self.save({'presence_mode': 'invisible'}).json()['body']['invisible']['remaining_seconds'], 86400-1200-7200)
+            User.objects.filter(pk=self.member.pk).update(interface_preferences={
+                'presence_mode': 'online', '_invisible_starts': [now.timestamp()-7200, now.timestamp()-100],
+            })
+            fresh = self.save({'presence_mode': 'invisible'}).json()['body']
+            self.assertEqual(fresh['invisible']['remaining_seconds'], 86400)
