@@ -23,25 +23,15 @@ class ClubTests(TestCase):
         result = self.client.post(self.url, data=json.dumps(payload),content_type='application/json', **headers) if payload else self.client.get(self.url+query,**headers)
         return result.json()['body']
 
-    def test_waitlist_owner_duplicate_and_scope(self):
-        a,b,c,d = self.team
-        data=dict(action='create',at=int(timezone.now().timestamp()+600),key='landlord',capacity=99)
-        self.assertTrue(self.call(a,**data))
-        self.assertTrue(self.call(a,**data))
-        record, = self.call(a)['fixtures']
-        self.assertEqual(record['capacity'],3)
-        fid=record['id']
-        self.assertEqual(self.call(self.outside)['fixtures'],[])
-        self.assertIsNone(self.call(self.outside,action='join',id=fid))
-        for player in (b,b,c,d):
-            self.assertTrue(self.call(player,action='join',id=fid))
-        self.assertEqual(self.call(d)['fixtures'][0]['position'],3)
-        self.assertIsNone(self.call(b,action='cancel',id=fid))
-        self.call(b,action='leave',id=fid)
-        self.assertEqual(self.call(d)['fixtures'][0]['position'],2)
-        self.call(a,action='cancel',id=fid)
-        self.assertEqual(self.call(d)['fixtures'],[])
-        self.assertIsNone(self.call(d,action='join',id=fid))
+    def test_retired_reservations_do_not_accept_legacy_clients(self):
+        from Activity.models import ClubFixture
+        user = self.team[0]
+        self.assertEqual(self.call(user)['fixtures'], [])
+        self.assertIsNone(self.call(user, action='create', at=int(timezone.now().timestamp()+600),
+                                    key='landlord', capacity=3))
+        self.assertFalse(ClubFixture.objects.exists())
+        for action in ('join', 'cancel', 'leave'):
+            self.assertIsNone(self.call(user, action=action, id=1))
 
     def test_ended_round_can_reopen_but_full_or_stale_tables_do_not_prompt(self):
         from Activity.models import LandlordSeat
