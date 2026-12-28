@@ -69,7 +69,7 @@ def snapshot(user, now=None):
     return {
         'values': preferences,
         'revision': revision,
-        'invisible': invisible_quota(saved, now),
+        'invisible': {**invisible_quota(saved, now), 'supports_exit_preference': True},
         'automatic_busy_until': automatic_busy_until(saved, now),
         'chronelle_bound': chronelle_bound(user),
     }

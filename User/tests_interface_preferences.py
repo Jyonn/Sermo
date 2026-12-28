@@ -257,6 +257,7 @@ class InterfacePreferencesTests(TestCase):
             self.save({'presence_mode': 'invisible'})
             self.assertEqual(self.save({key: True, 'presence_mode': 'auto'}).status_code, 409)
             plain = self.save({'presence_mode': 'busy'}).json()['body']
+            self.assertTrue(plain['invisible']['supports_exit_preference'])
             self.assertNotIn(key, plain['values'])
             self.assertEqual(plain['invisible']['remaining_seconds'], 22*3600)
             self.save({'presence_mode': 'invisible'})
