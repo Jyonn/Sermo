@@ -1,7 +1,7 @@
 import json
 from django.test import TestCase
 from Chat.models import Chat
-from Message.models import LinkPreview, LinkPreviewStatusChoice, Message, MessageTypeChoice as Kind
+from Message.models import Message, MessageTypeChoice as Kind
 from Space.models import Space
 from User.models import User
 from Friendship.models import Friendship, FriendshipStatusChoice, SavedReference
@@ -48,60 +48,45 @@ class LibraryTests(TestCase):
         self.call(self.me,remove=True,**args)
         self.assertFalse(SavedReference.objects.exists())
 
-    def test_private_timeline_and_shared_todo(self):
-        mine='together/'+str(self.peer.pk)
-        theirs='together/'+str(self.me.pk)
-        self.assertEqual(self.call(self.me,mine)['count'],1)
+    def test_daily_counts_are_visible_private_and_local(self):
+        import datetime
+        mine = 'together/'+str(self.peer.pk)
+        theirs = 'together/'+str(self.me.pk)
+        self.relation.created_at = datetime.datetime(2024, 1, 1, tzinfo=datetime.timezone.utc)
+        self.relation.responded_at = self.relation.created_at
+        self.relation.save()
+        for minute, user in enumerate([self.peer, self.me, self.peer]):
+            row = Message.objects.create(chat=self.chat, user=user, type=Kind.TEXT, content='secret')
+            Message.objects.filter(pk=row.pk).update(created_at=datetime.datetime(
+                2024, 1, 1, 15, 59, tzinfo=datetime.timezone.utc)+datetime.timedelta(minutes=minute))
         self.message.hide_for(self.me)
-        self.assertEqual(self.call(self.me,mine)['count'],0)
-        self.assertEqual(self.call(self.peer,theirs)['count'],1)
-        self.assertIsNone(self.call(self.other,mine))
-        row=self.call(self.me,mine,kind='task',title='picnic')
-        self.assertTrue(self.call(self.peer,theirs,done=True,id=row['id'])['done'])
-        self.assertIsNone(self.call(self.peer,theirs,remove=True,id=row['id']))
+        for kind in (Kind.SYSTEM, Kind.FLASH_IMAGE, Kind.VOICE_CALL):
+            Message.objects.create(chat=self.chat, user=self.me, type=kind)
+        value = self.call(self.me, mine)
+        self.assertEqual(value['daily'], [dict(day='2024-01-01', total=1, mine=0),
+                                         dict(day='2024-01-02', total=2, mine=1)])
+        self.assertEqual(value['count'], 3)
+        self.assertEqual(self.call(self.peer, theirs)['count'], 4)
+        self.assertNotIn('secret', str(value))
+        self.assertIsNone(self.call(self.other, mine))
+
+    def test_only_owner_can_edit_or_remove_shared_dates(self):
+        mine = 'together/'+str(self.peer.pk)
+        theirs = 'together/'+str(self.me.pk)
+        for kind in ['task','note']:
+            self.assertIsNone(self.call(self.me, mine, kind=kind, title='old'))
+        fields = dict(kind='date', title='picnic', day='2024-02-29')
+        row = self.call(self.me, mine, **fields)
+        self.assertEqual(self.call(self.peer, theirs)['entries'][0]['day'], fields['day'])
+        fields.update(title='trip', id=row['id'])
+        self.assertIsNone(self.call(self.peer, theirs, **fields))
+        self.assertEqual(self.call(self.me, mine, **fields)['title'], 'trip')
+        self.assertIsNone(self.call(self.peer, theirs, remove=True, id=row['id']))
+        self.call(self.me, mine, remove=True, id=row['id'])
+        self.assertEqual(self.call(self.peer, theirs)['entries'], [])
         self.relation.status=FriendshipStatusChoice.DELETED
         self.relation.save()
         self.assertIsNone(self.call(self.me,mine))
-
-    def test_memory_labels_expose_only_preview_fields(self):
-        url = 'https://y.music.163.com/m/song?id=123'
-        LinkPreview.objects.create(url=url, url_hash=LinkPreview.hash_url(url),
-            status=LinkPreviewStatusChoice.READY,
-            provider_data=dict(title='Song', artists=['Alice', 'Bob'], cover_url='https://example.org/a.png',
-                               audio_url='private'))
-        for text in [url+'&tracking=1', '分享A的单曲《B》https://music.163.com/song?id=456',
-                     'https://pocklo.jyonn.space/share/secret']:
-            Message.objects.create(chat=self.chat, user=self.peer, type=Kind.TEXT, content=text)
-        result = self.call(self.me, 'together/'+str(self.peer.pk))
-        unknown, parsed, cached = result['moments']
-        self.assertEqual(unknown['text'], '')
-        self.assertEqual((parsed['text'], parsed['artist']), ('B', 'A'))
-        self.assertEqual((cached['text'], cached['artist']), ('Song', 'Alice / Bob'))
-        self.assertEqual(cached['thumbnail'], 'https://example.org/a.png')
-        self.assertNotIn('private', str(result))
-        self.assertNotIn('secret', str(result))
-
-    def test_place_history_cursor_is_scoped_and_stable(self):
-        route = 'together/'+str(self.peer.pk)
-        places = [Message.objects.create(chat=self.chat, user=self.peer, type=Kind.LOCATION,
-            content=json.dumps(dict(address='Place '+str(i), latitude=1))) for i in range(39)]
-        Message.objects.filter(chat=self.chat, type=Kind.LOCATION).update(created_at=places[-1].created_at)
-        places[1].hide_for(self.me)
-        first = self.call(self.me, route)
-        self.assertEqual(first['counts']['place'], 38)
-        self.assertEqual(len(first['moments']), 12)
-        self.assertEqual(first['moments'][0]['text'], 'Place 38')
-        self.assertNotIn('latitude', str(first))
-        path = route+'?category=place&before='
-        next_path = path+str(first['moments'][-1]['id'])
-        self.assertIsNone(self.call(self.other, next_path))
-        self.assertIsNone(self.call(self.me, path+str(places[1].pk)))
-        second = self.call(self.me, next_path)
-        self.assertTrue(second['more'])
-        last = self.call(self.me, path+str(second['moments'][-1]['id']))
-        self.assertFalse(last['more'])
-        self.assertEqual([row['id'] for row in first['moments']+second['moments']+last['moments']],
-                         [p.pk for p in reversed(places) if p != places[1]])
 
     def test_inbox_scoped_and_tracks_source(self):
         row=Message.objects.create(chat=self.chat,user=self.peer,type=Kind.WEATHER_CITY_REQUEST,content=json.dumps(
