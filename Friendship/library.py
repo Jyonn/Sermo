@@ -5,11 +5,12 @@ from collections import defaultdict
 
 from django.db import transaction
 from django.db.models import Q, Count, F, ExpressionWrapper, DateTimeField
-from django.db.models.functions import TruncDate
+from django.db.models.functions import ExtractHour, TruncDate
 from django.utils import timezone
 from django.views import View
 
 from Chat.models import Chat, ChatTypeChoice, ChatMemberStatusChoice, ChatPurposeChoice
+from Friendship.chat_stats import RANGES, statistics
 from Friendship.models import Friendship, SavedReference, SharedMemory, PrivateContact
 from Friendship.validators import FriendshipErrors
 from Message.models import Message, MessageTypeChoice as Kind
@@ -199,8 +200,11 @@ class TogetherView(View):
         user = request.user
         relation = pair(user, peer_id)
         since = relation.responded_at or relation.created_at
+        period = request.GET.get('stats')
+        if period is not None and period not in RANGES:
+            raise FriendshipErrors.INVALID_TARGET
         # Keep empty collection fields for clients still running the old drawer.
-        result = dict(since=since.timestamp(), entries=[memory(item, user) for item in
+        result = dict(since=since.timestamp(), entries=[] if period else [memory(item, user) for item in
                       anniversaries(relation).order_by('day', 'pk')], chat=None, counts={}, moments=[], daily=[])
         if not user.space.chat_enabled:
             return result
@@ -215,8 +219,18 @@ class TogetherView(View):
         rows = Message.visible_for_user(chat, user).filter(
             created_at__gte=since, is_anonymous=False, user_id__in=(user.pk, peer_id)
         ).exclude(type__in=[Kind.FLASH_IMAGE, Kind.SYSTEM, Kind.VOICE_CALL])
+        if period:
+            return statistics(rows, user.pk, since, period, request)
         # Same Shanghai calendar as message search, even without MySQL time zone tables.
         wall_clock = ExpressionWrapper(F('created_at') + datetime.timedelta(hours=8), output_field=DateTimeField())
+        if request.GET.get('overview') == '1':
+            hours = [[0, 0] for _ in range(24)]
+            hour = ExtractHour(wall_clock, tzinfo=datetime.timezone.utc)
+            for row in rows.order_by().annotate(hour=hour).values('hour', 'user_id').annotate(total=Count('pk')):
+                hours[row['hour']][int(row['user_id'] != user.pk)] = row['total']
+            result.update(chat=chat.pk, hours=hours, count=sum(map(sum, hours)),
+                          first_id=rows.order_by('created_at', 'pk').values_list('pk', flat=True).first())
+            return result
         days = rows.order_by().annotate(day=TruncDate(wall_clock, tzinfo=datetime.timezone.utc)).values('day').annotate(
             total=Count('pk'), mine=Count('pk', filter=Q(user_id=user.pk))).order_by('day')
         result['daily'] = [dict(day=row['day'].isoformat(), total=row['total'], mine=row['mine']) for row in days]

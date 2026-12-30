@@ -70,6 +70,69 @@ class LibraryTests(TestCase):
         self.assertNotIn('secret', str(value))
         self.assertIsNone(self.call(self.other, mine))
 
+    def test_chat_statistics_and_overview(self):
+        import datetime as dt
+        from Sticker.models import StickerAsset
+        base = dt.datetime(2024, 1, 6, 15, 50, tzinfo=dt.timezone.utc)  # Saturday 23:50
+        self.relation.responded_at = base
+        self.relation.save()
+        self.message.hide_for(self.me)
+        asset = StickerAsset.objects.create(content_hash='a'*64, storage_key='a.png')
+        payload = json.dumps(dict(asset_id=asset.pk))
+        for minute, sender, kind in [(0,self.peer,Kind.TEXT), (12,self.me,Kind.STICKER),
+                                     (15,self.peer,Kind.STICKER), (45,self.me,Kind.IMAGE),
+                                     (55,self.peer,Kind.TEXT), (120,self.me,Kind.VIDEO),
+                                     (1450,self.peer,Kind.AUDIO), (1451,self.me,Kind.AUDIO),
+                                     (1452,self.me,Kind.SYSTEM), (1452,self.me,Kind.FLASH_IMAGE),
+                                     (1452,self.me,Kind.VOICE_CALL)]:
+            m = Message.objects.create(chat=self.chat, user=sender, type=kind,
+                                       content=payload if kind==Kind.STICKER else 'private')
+            Message.objects.filter(pk=m.pk).update(created_at=base+dt.timedelta(minutes=minute))
+        route = 'together/'+str(self.peer.pk)
+        overview = self.call(self.me,route+'?overview=1')
+        data = self.call(self.me,route+'?stats=all')
+        self.assertEqual(overview['count'], 8)
+        self.assertEqual(data['hours'], overview['hours'])
+        self.assertEqual(data['hours'][23], [0,1])
+        self.assertEqual(data['weekdays'][6], [3,2])
+        self.assertEqual(data['formats']['sticker'], [1,1])
+        self.assertEqual(data['openers'], dict(sessions=[1,2], days=[1,1], weekend=[1,1], late=[1,2]))
+        self.assertEqual(data['streak'], 2)
+        self.assertEqual(data['nights'], 2)
+        self.assertEqual(data['crossings'], 1)
+        self.assertEqual(data['busiest']['count'], 3)
+        self.assertEqual(data['longest']['end']-data['longest']['start'], 900)
+        self.assertEqual(data['stickers']['shared'],[dict(uri='http://testserver'+asset.resource_uri(),count=2)])
+        self.assertNotIn('private', str(data))
+        self.assertIsNone(self.call(self.other,route+'?stats=all'))
+        self.assertIsNone(self.call(self.me,route+'?stats=bad'))
+
+    def test_period_boundary_and_private_stickers(self):
+        import datetime as dt
+        from Sticker.models import StickerAsset
+        asset = StickerAsset.objects.create(content_hash='e'*64,storage_key='e.png')
+        base = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).replace(
+            hour=0,minute=0,second=0,microsecond=0)-dt.timedelta(days=29)
+        self.relation.responded_at = base-dt.timedelta(days=2)
+        self.relation.save()
+        self.message.hide_for(self.me)
+        for i, offset in enumerate([-5, 0, 1, 2, 3, 4]):
+            m=Message.objects.create(chat=self.chat,user=self.me if i%2 else self.peer,type=Kind.STICKER,
+                                     content=json.dumps(dict(asset_id=asset.pk)),is_anonymous=i==3)
+            Message.objects.filter(pk=m.pk).update(created_at=base+dt.timedelta(minutes=offset))
+            if i==2:
+                m.hide_for(self.me)
+            if i==4:
+                Message.objects.filter(pk=m.pk).update(is_deleted=True)
+        route='together/'+str(self.peer.pk)+'?stats='
+        stats=self.call(self.me,route+'30')
+        self.assertEqual(stats['first'],base.date().isoformat())
+        self.assertEqual(stats['openers']['sessions'],[0,0])
+        self.assertEqual(stats['stickers']['mine'][0]['count'],2)
+        self.assertEqual(stats['stickers']['shared'],[])
+        self.assertEqual(self.call(self.me,route+'90')['openers']['sessions'],[0,1])
+        self.assertEqual(self.call(self.me,route+'year')['today'],stats['today'])
+
     def test_only_owner_can_edit_or_remove_shared_dates(self):
         mine = 'together/'+str(self.peer.pk)
         theirs = 'together/'+str(self.me.pk)
