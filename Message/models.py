@@ -1355,6 +1355,7 @@ class Message(models.Model):
             ~Q(type=MessageTypeChoice.SYSTEM)
             | Q(type=MessageTypeChoice.SYSTEM, content__startswith='{"kind":"system","event":"weather_city_request",')
             | Q(type=MessageTypeChoice.SYSTEM, content__startswith='{"kind":"system","event":"invitation_response",')
+            | Q(type=MessageTypeChoice.SYSTEM, content__startswith='{"kind":"system","event":"anniversary_added",')
         )
 
     @classmethod
@@ -1388,6 +1389,9 @@ class Message(models.Model):
                 if getattr(viewer, 'pk', None) == recipient:
                     return _('%(actor)s asked you to share your city') % dict(actor=actor)
                 return _('%(actor)s asked for the city to use for chat weather') % dict(actor=actor)
+            if event == 'anniversary_added':
+                return _('%(actor)s added an anniversary “%(title)s” · %(day)s') % dict(
+                    actor=actor, title=payload.get('anniversary_title', ''), day=payload.get('anniversary_day', ''))
             if event == 'invitation_response':
                 outcome = payload.get('invitation_outcome')
                 kind = payload.get('invitation_kind')
@@ -2070,7 +2074,7 @@ class Message(models.Model):
         if self.type == MessageTypeChoice.TEXT:
             return self.readable_text()
         if self.type == MessageTypeChoice.OFFICIAL_NOTICE or (
-            self.type == MessageTypeChoice.SYSTEM and self._parse_payload(self.content).get('event') == 'invitation_response'
+            self.type == MessageTypeChoice.SYSTEM and self._parse_payload(self.content).get('event') in ('invitation_response', 'anniversary_added')
         ):
             return self.system_message_text()
         if self.type == MessageTypeChoice.SUBMISSION_INVITE and self._parse_payload(self.content).get('research'):

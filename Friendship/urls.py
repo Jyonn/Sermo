@@ -14,9 +14,8 @@ from Friendship.views import (
 )
 
 from Friendship.actions import ActionsView
-from Friendship.library import FavoritesView, TogetherView, ContactView
+from Friendship.library import FavoritesView, TogetherView
 urlpatterns = [
-    path('contact/<int:peer_id>', ContactView.as_view()),
     path('favorites', FavoritesView.as_view()),
     path('inbox', ActionsView.as_view()),
     path('together/<int:peer_id>', TogetherView.as_view()),

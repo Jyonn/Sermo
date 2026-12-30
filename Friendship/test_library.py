@@ -1,6 +1,7 @@
 import json
 from django.test import TestCase
-from Chat.models import Chat
+from django.urls import resolve, Resolver404
+from Chat.models import Chat, ChatReadState
 from Message.models import Message, MessageTypeChoice as Kind
 from Space.models import Space
 from User.models import User
@@ -23,15 +24,48 @@ class LibraryTests(TestCase):
         response=self.client.post(url,data=json.dumps(payload),content_type='application/json',**headers) if payload else self.client.get(url,**headers)
         return response.json()['body']
 
-    def test_private_notes_not_shared_with_contact(self):
-        route='contact/'+str(self.peer.pk)
-        note=self.call(self.me,route,note='sunday',tags=['team','team'])
-        self.assertEqual(note,dict(note='sunday',tags=['team']))
-        self.assertEqual(self.call(self.me,route),note)
-        self.assertEqual(self.call(self.peer,'contact/'+str(self.me.pk))['note'],'')
-        self.assertIsNone(self.call(self.other,route,note='write',tags=[]))
-        self.relation.delete()
-        self.assertIsNone(self.call(self.me,route))
+    def test_private_contact_endpoint_removed(self):
+        with self.assertRaises(Resolver404):
+            resolve('/friends/contact/'+str(self.peer.pk))
+
+    def test_anniversary_notice_is_chat_activity_only_on_creation(self):
+        route = 'together/'+str(self.peer.pk)
+        fields = dict(kind='date', title='picnic', day='2024-02-29')
+        self.assertTrue(self.call(self.me, route)['announces_dates'])
+        self.assertIsNone(self.call(self.other, route, **fields))
+        self.assertIsNone(self.call(self.me, route, **{**fields, 'day':'bad'}))
+        self.assertFalse(Message.objects.filter(type=Kind.SYSTEM).exists())
+        entry = self.call(self.me, route, **fields)
+        notice = Message.objects.get(chat=self.chat, type=Kind.SYSTEM)
+        self.assertEqual(notice.user_id, self.me.pk)
+        self.assertEqual(json.loads(notice.content)['event'], 'anniversary_added')
+        self.assertEqual(notice.sync_events.count(), 1)
+        self.assertEqual(Message.latest_preview_for_user(self.chat, self.peer), notice)
+        self.assertEqual(ChatReadState.unread_count(self.chat, self.peer), 1)
+        self.assertIn('picnic', notice.system_message_text(self.peer))
+        self.assertIn('2024-02-29', notice.system_message_text(self.me))
+        self.assertEqual(self.call(self.me, route+'?overview=1')['count'], 1)
+        self.call(self.me, route, id=entry['id'], **{**fields, 'title':'trip'})
+        self.call(self.me, route, id=entry['id'], remove=True)
+        self.assertEqual(Message.objects.filter(type=Kind.SYSTEM).count(), 1)
+
+    def test_first_anniversary_respects_space_chat_setting(self):
+        Friendship.objects.create(space=self.me.space, user_low=self.me, user_high=self.other,
+                                  status=FriendshipStatusChoice.ACCEPTED)
+        route = 'together/'+str(self.other.pk)
+        fields = dict(kind='date', title='first day', day='2025-12-30')
+        before = Chat.objects.count()
+        Space.objects.filter(pk=self.me.space_id).update(chat_enabled=False)
+        self.assertFalse(self.call(self.me, route)['announces_dates'])
+        self.assertEqual(self.call(self.me, route, **fields)['title'], 'first day')
+        self.assertEqual(Chat.objects.count(), before)
+        self.assertFalse(Message.objects.filter(type=Kind.SYSTEM).exists())
+        Space.objects.filter(pk=self.me.space_id).update(chat_enabled=True)
+        self.call(self.me, route, **{**fields, 'title':'second day'})
+        notice = Message.objects.get(type=Kind.SYSTEM)
+        self.assertTrue(notice.chat.has_active_member(self.other))
+        self.assertTrue(notice.chat.has_active_member(self.me))
+        self.assertFalse(notice.chat.has_active_member(self.peer))
 
     def test_scope_and_revocation(self):
         args=dict(id=self.message.pk,source='chat')

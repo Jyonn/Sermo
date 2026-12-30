@@ -13,6 +13,10 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
+#, python-format
+msgid "%(actor)s added an anniversary “%(title)s” · %(day)s"
+msgstr "%(actor)s 添加了纪念日「%(title)s」 · %(day)s"
+
 #| msgid "Group Chat ({num})"
 msgid "Group Chat"
 msgstr "群聊"

@@ -11,7 +11,7 @@ from django.views import View
 
 from Chat.models import Chat, ChatTypeChoice, ChatMemberStatusChoice, ChatPurposeChoice
 from Friendship.chat_stats import RANGES, statistics
-from Friendship.models import Friendship, SavedReference, SharedMemory, PrivateContact
+from Friendship.models import Friendship, SavedReference, SharedMemory
 from Friendship.validators import FriendshipErrors
 from Message.models import Message, MessageTypeChoice as Kind
 from PlatformAdmin.operations import require_feature
@@ -146,8 +146,8 @@ class FavoritesView(View):
         return serialize(ref,sources)
 
 
-def pair(user, peer, writing=False, feature='relationships'):
-    require_feature(feature,user)
+def pair(user, peer, writing=False):
+    require_feature('relationships',user)
     if not valid_id(peer) or peer==user.pk:
         raise FriendshipErrors.REQUEST_FORBIDDEN
     queryset = Friendship.accepted_relations_of(user)
@@ -159,29 +159,25 @@ def pair(user, peer, writing=False, feature='relationships'):
     return friendship
 
 
-class ContactView(View):
-    @auth.require_user
-    def get(self, request, peer_id):
-        relation = pair(request.user,peer_id,feature='profile')
-        note = PrivateContact.objects.filter(owner=request.user,friendship=relation).values('note','tags').first()
-        return note or dict(note='',tags=[])
+def direct_chat(user, peer_id):
+    def active(uid):
+        return Q(chat_members__user_id=uid, chat_members__status=ChatMemberStatusChoice.ACTIVE)
 
-    @auth.require_user
-    @transaction.atomic
-    def post(self, request, peer_id):
-        relation = pair(request.user,peer_id,writing=True,feature='profile')
-        data = body(request)
-        note = label(data.get('note'),300)
-        tags = data.get('tags')
-        if not isinstance(tags,list) or len(tags)>8:
-            raise FriendshipErrors.INVALID_TARGET
-        tags = list(dict.fromkeys(label(t,16) for t in tags if label(t,16)))
-        key = dict(owner=request.user, friendship=relation)
-        if not note and not tags:
-            PrivateContact.objects.filter(**key).delete()
-        else:
-            PrivateContact.objects.update_or_create(**key,defaults=dict(note=note,tags=tags))
-        return dict(note=note,tags=tags)
+    return Chat.objects.filter(active(user.pk), space=user.space, is_deleted=False,
+        chat_type=ChatTypeChoice.DIRECT, purpose=ChatPurposeChoice.NORMAL).filter(active(peer_id)).first()
+
+
+def announce_anniversary(user, relation, item):
+    peer_id = relation.user_high_id if relation.user_low_id == user.pk else relation.user_low_id
+    chat = direct_chat(user, peer_id)
+    if chat is None:
+        peer = relation.user_high if relation.user_high_id == peer_id else relation.user_low
+        chat = Chat.get_or_create_direct(user, peer)
+    if chat.purpose != ChatPurposeChoice.NORMAL:
+        return
+    notice = Message.create_system(chat, user, 'anniversary_added',
+                                   anniversary_title=item.title, anniversary_day=item.day.isoformat())
+    Chat.objects.filter(pk=chat.pk, last_chat_at__lt=notice.created_at).update(last_chat_at=notice.created_at)
 
 
 def memory(row, user):
@@ -206,14 +202,11 @@ class TogetherView(View):
         # Keep empty collection fields for clients still running the old drawer.
         result = dict(since=since.timestamp(), entries=[] if period else [memory(item, user) for item in
                       anniversaries(relation).order_by('day', 'pk')], chat=None, counts={}, moments=[], daily=[])
+        result['announces_dates'] = user.space.chat_enabled
         if not user.space.chat_enabled:
             return result
 
-        def active(uid):
-            return Q(chat_members__user_id=uid, chat_members__status=ChatMemberStatusChoice.ACTIVE)
-
-        chat = Chat.objects.filter(active(user.pk), space=user.space, is_deleted=False,
-            chat_type=ChatTypeChoice.DIRECT, purpose=ChatPurposeChoice.NORMAL).filter(active(peer_id)).first()
+        chat = direct_chat(user, peer_id)
         if not chat or not chat.has_active_member(user):
             return result
         rows = Message.visible_for_user(chat, user).filter(
@@ -267,5 +260,8 @@ class TogetherView(View):
             raise FriendshipErrors.INVALID_TARGET
         check_user_text(request, title, ContentSafetyScene.SOCIAL)
         item.title = title
+        creating = item.pk is None
         item.save()
+        if creating and user.space.chat_enabled:
+            announce_anniversary(user, relation, item)
         return memory(item, user)
