@@ -21,7 +21,7 @@ class Command(BaseCommand):
 
         while True:
             assets = list(
-                StickerAsset.objects.filter(id__gt=last_id)
+                StickerAsset.objects.filter(id__gt=last_id, reservations__isnull=True)
                 .order_by('id')[:batch_size]
             )
             if not assets:

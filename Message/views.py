@@ -507,8 +507,9 @@ class MessageResourceView(View):
 
     @auth.require_user
     @analyse.query(MessageParams.resource_id)
+    @transaction.atomic
     def delete(self, request: Request):
-        resource = MediaResource.objects.filter(id=request.query.resource_id, owner=request.user, library_active=True).first()
+        resource = MediaResource.objects.select_for_update().filter(id=request.query.resource_id, owner=request.user, library_active=True).first()
         if resource is None or resource.kind not in {MediaAsset.KIND_VIDEO, MediaAsset.KIND_FILE}:
             raise MessageErrors.MEDIA_ASSET_INVALID
         if resource.recalculate_reference_count() > 0:

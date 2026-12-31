@@ -953,6 +953,39 @@ class Message(models.Model):
         return self.visible_for_user(self.chat, user).filter(id=self.id).exists()
 
     @classmethod
+    def require_composer_capability(cls, user, message_type):
+        kind = {
+            MessageTypeChoice.TEXT: 'text', MessageTypeChoice.STICKER: 'sticker',
+            MessageTypeChoice.LOCATION: 'location', MessageTypeChoice.FLASH_IMAGE: 'image',
+        }.get(message_type) or cls.MEDIA_KIND_BY_TYPE.get(message_type)
+        if kind:
+            user.require_capability(f'chat.message.send.{kind}')
+
+    @classmethod
+    def validate_media_resource(cls, user, message_type, resource):
+        kind = cls.MEDIA_KIND_BY_TYPE.get(message_type)
+        if (not kind or not resource or not resource.can_be_used_by(user)
+                or resource.kind != MediaAsset.kind_for_name(kind)
+                or resource.asset.status == MediaAsset.STATUS_FAILED or not resource.library_active):
+            raise MessageErrors.MEDIA_ASSET_INVALID
+
+    @classmethod
+    def sticker_asset_for(cls, user, content):
+        from Sticker.models import StickerAsset, UserSticker
+        ref = cls._parse_payload(content)
+        key = ref.get('sticker_id') or ref.get('asset_id')
+        if not str(key).isdecimal() or len(str(key)) > 19 or not 0 < int(key) < 2**63:
+            raise MessageErrors.PAYLOAD_INVALID
+        if ref.get('sticker_id'):
+            sticker = UserSticker.objects.filter(id=int(key), user=user).select_related('asset').first()
+            asset = sticker.asset if sticker else None
+        else:
+            asset = StickerAsset.objects.filter(id=int(key)).first()
+        if not asset:
+            raise MessageErrors.PAYLOAD_INVALID
+        return asset
+
+    @classmethod
     @transaction.atomic
     def create(cls, chat: Chat, user: User, message_type, content, reply_to=None, client_message_id=None, mention_user_ids=None, media_resource=None, *, flash_image=False, is_anonymous=False, anonymous_token='', excerpt=None):
         if message_type in (MessageTypeChoice.SYSTEM, MessageTypeChoice.FORWARD_BUNDLE, MessageTypeChoice.OFFICIAL_NOTICE, MessageTypeChoice.SUBMISSION_INVITE, MessageTypeChoice.VOICE_CALL, MessageTypeChoice.CHRONELLE_INVITE, MessageTypeChoice.WEATHER_CITY_REQUEST):
@@ -972,24 +1005,12 @@ class Message(models.Model):
                 chat.submission_record.require_send_allowed(user)
             if reply_to is not None and message_type != MessageTypeChoice.TEXT:
                 raise MessageErrors.REPLY_TEXT_ONLY
+            cls.require_composer_capability(user, message_type)
             if message_type == MessageTypeChoice.TEXT:
-                user.require_capability('chat.message.send.text')
                 reference = cls.site_reference_from_text(content, user) if reply_to is None and not is_anonymous else None
                 if reference is not None:
                     message_type = MessageTypeChoice.STATEMENT if reference['kind'] == 'statement' else MessageTypeChoice.ACTIVITY
                     content = json.dumps(reference, separators=(',', ':'), ensure_ascii=False)
-            capability = {
-                MessageTypeChoice.IMAGE: 'chat.message.send.image',
-                MessageTypeChoice.FLASH_IMAGE: 'chat.message.send.image',
-                MessageTypeChoice.AUDIO: 'chat.message.send.audio',
-                MessageTypeChoice.LOCATION: 'chat.message.send.location',
-                MessageTypeChoice.VIDEO: 'chat.message.send.video',
-                MessageTypeChoice.STICKER: 'chat.message.send.sticker',
-            }.get(message_type)
-            if capability:
-                user.require_capability(capability)
-            elif message_type == MessageTypeChoice.FILE:
-                user.require_capability('chat.message.send.file')
             if message_type == MessageTypeChoice.FLASH_IMAGE:
                 user.require_capability('chat.message.flash_image')
             if reply_to is not None and (
@@ -1014,15 +1035,7 @@ class Message(models.Model):
                     raise MessageErrors.REPLY_TARGET_INVALID
                 reply_excerpt = reply_to.verify_excerpt(excerpt)
             if media_resource is not None:
-                expected_kind = cls.MEDIA_KIND_BY_TYPE.get(message_type)
-                if (
-                    expected_kind is None
-                    or not media_resource.can_be_used_by(user)
-                    or media_resource.kind != MediaAsset.kind_for_name(expected_kind)
-                    or media_resource.asset.status == MediaAsset.STATUS_FAILED
-                    or not media_resource.library_active
-                ):
-                    raise MessageErrors.MEDIA_ASSET_INVALID
+                cls.validate_media_resource(user, message_type, media_resource)
                 normalized_content = ''
             elif message_type == MessageTypeChoice.FLASH_IMAGE:
                 normalized_content = ''
@@ -1053,19 +1066,7 @@ class Message(models.Model):
                 from Message.shared_references import payload
                 payload(message_type, cls._parse_payload(normalized_content), user, require_access=True)
             if message_type == MessageTypeChoice.STICKER:
-                from Sticker.models import StickerAsset, UserSticker
-                sticker_payload = cls._parse_payload(content)
-                asset = None
-                if sticker_payload.get('sticker_id'):
-                    sticker = UserSticker.objects.filter(
-                        id=sticker_payload.get('sticker_id'),
-                        user=user,
-                    ).select_related('asset').first()
-                    asset = sticker.asset if sticker is not None else None
-                elif sticker_payload.get('asset_id'):
-                    asset = StickerAsset.objects.filter(id=sticker_payload.get('asset_id')).first()
-                if asset is None:
-                    raise MessageErrors.PAYLOAD_INVALID
+                asset = cls.sticker_asset_for(user, content)
                 normalized_content = json.dumps(
                     dict(kind='sticker', asset_id=asset.id),
                     separators=(',', ':'),
@@ -3201,6 +3202,7 @@ class MediaResource(models.Model):
     def available_reference_q():
         return (
             Q(messages__is_deleted=False)
+            | Q(reservations__isnull=False)
             | Q(forward_items__bundle__messages__is_deleted=False)
             | Q(welcome_templates__isnull=False)
         )
@@ -3237,6 +3239,7 @@ class MediaResource(models.Model):
         count = self.messages.filter(is_deleted=False).count()
         count += self.forward_items.filter(bundle__messages__is_deleted=False).count()
         count += self.welcome_templates.count()
+        count += self.reservations.count()
         count += self.research_resources.count()
         count += self.research_evidence.count()
         if self.reference_count != count:

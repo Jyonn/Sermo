@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timedelta
 from unittest.mock import patch
 from uuid import uuid4
@@ -8,7 +9,9 @@ from django.utils import timezone
 
 from Chat.models import Chat, ChatMember, ChatMemberStatusChoice, ChatReadState, ChatTypeChoice, ScheduledMessage
 from Chat.scheduled import BEIJING, dispatch_batch, quota
-from Message.models import Message, MessageEvent, MessageTypeChoice
+from Message.models import MediaAsset, MediaResource, Message, MessageEvent, MessageTypeChoice
+from Sticker.models import StickerAsset, UserSticker
+from Sticker.services import delete_unreferenced_sticker_asset
 from Space.models import Space
 from User.models import NotificationEvent, User, UserStateEvent
 from utils.auth import get_login_token
@@ -16,10 +19,13 @@ from utils.auth import get_login_token
 
 class ScheduleTests(TestCase):
     def setUp(self):
-        space = Space.objects.create(name='Test', slug='scheduled', email='test@example.com')
+        space = Space.objects.create(name='Test', slug='scheduled', email='test@example.com',
+                                     admin_phone_verified_at=timezone.now())
         self.me, self.peer, self.other = [User.create(space=space, name=name) for name in ('VIP', 'Friend', 'Member')]
         self.me.is_permanent_vip = True
-        self.me.save(update_fields=['is_permanent_vip'])
+        self.me.growth_score = 20000
+        self.me.password = '!test'
+        self.me.save(update_fields=['is_permanent_vip', 'growth_score', 'password'])
         Chat.ensure_direct_friendship(self.me, self.peer)
         self.chat = Chat.get_or_create_direct(self.me, self.peer)
         self.group = Chat.objects.create(space=space, chat_type=ChatTypeChoice.GROUP, created_by=self.me)
@@ -46,6 +52,104 @@ class ScheduleTests(TestCase):
 
     def due(self):
         ScheduledMessage.objects.update(scheduled_at=timezone.now(), next_attempt_at=timezone.now())
+
+    def media(self, name):
+        key = f'sermo/messages/{name}/{uuid4().hex}'
+        asset = MediaAsset.objects.create(source_key=key, source_uri='https://example.org/' + key,
+            file_size=5120, status=MediaAsset.STATUS_READY, kind=MediaAsset.kind_for_name(name))
+        return MediaResource.objects.create(owner=self.me, asset=asset, kind=asset.kind, file_name='sample')
+
+    def test_media_batch_delivery_and_retention(self):
+        resources = [self.media(kind) for kind in ('image', 'video', 'audio', 'file')]
+        data = dict(action='batch', visibility='visible', scheduled_at=self.at, items=[
+            dict(request_id=str(uuid4()), type=kind, resource_id=resource.id)
+            for kind, resource in zip((1, 4, 5, 2), resources)])
+        self.assertEqual(self.api(data)['quota']['remaining'], 6)
+        self.assertEqual(self.api(data)['quota']['remaining'], 6)
+        rows = self.api(user=self.peer)['items']
+        self.assertEqual([row['payload']['kind'] for row in rows], ['image', 'video', 'audio', 'file'])
+        self.assertTrue(all(row['payload']['uri'] and 'resource_id' not in row for row in rows))
+        self.assertIn('thumbnail_uri', rows[0]['payload'])
+        self.assertFalse(Message.objects.filter(chat=self.chat).exists())
+        for resource in resources:
+            self.assertEqual(resource.recalculate_reference_count(), 1)
+        self.due()
+        self.assertEqual(dispatch_batch(), 4)
+        self.assertEqual(dispatch_batch(), 0)
+        self.assertEqual(list(Message.objects.filter(chat=self.chat).order_by('id')
+                              .values_list('media_resource_id', flat=True)), [r.pk for r in resources])
+        for resource in resources:
+            resource.refresh_from_db()
+            self.assertEqual(resource.reference_count, 1)
+            self.assertFalse(resource.reservations.exists())
+
+    def test_sealed_media_edits_and_cancellation(self):
+        resource = self.media('image')
+        item = self.api(self.create(type=1, content='', resource_id=resource.id, visibility='reveal'))['items'][0]
+        sealed = self.api(user=self.peer)['items'][0]
+        self.assertTrue({'type', 'payload', 'resource_id'}.isdisjoint(sealed))
+        item = self.api(self.change(item, 'edit', scheduled_at=self.at+2, visibility='visible'))['items'][0]
+        self.assertEqual(self.api(user=self.peer)['items'][0]['payload']['uri'], item['payload']['uri'])
+        self.api(self.change(item, 'cancel'))
+        self.assertEqual(resource.recalculate_reference_count(), 0)
+        self.assertFalse(resource.asset.resources.filter(MediaResource.available_reference_q()).exists())
+
+    def test_resource_ownership_type_and_batch_rollback(self):
+        image = self.media('image')
+        valid = self.create(type=1, content='', resource_id=image.id)
+        for invalid in [dict(valid, type=4), dict(valid, type=19), self.create(type=1, content='{}')]:
+            self.api(invalid, status=400)
+        self.api(dict(action='batch', items=[valid, self.create(type=3)], scheduled_at=self.at), status=400)
+        image.owner = self.peer
+        image.save()
+        self.api(valid, status=400)
+        self.assertFalse(ScheduledMessage.objects.exists())
+
+    def test_media_rechecks_permissions_at_delivery(self):
+        request = self.create(type=1, content='', resource_id=self.media('image').id)
+        self.api(request)
+        User.objects.filter(pk=self.me.pk).update(growth_score=0)
+        self.api(dict(request, request_id=str(uuid4())), status=403)
+        self.due()
+        dispatch_batch()
+        self.assertEqual(ScheduledMessage.objects.get().status, 'failed')
+        self.assertFalse(Message.objects.filter(type=1).exists())
+
+    def test_insufficient_credit_rolls_back_all_attachments(self):
+        for _ in range(9):
+            self.api(self.create())
+        resource = self.media('video')
+        data = dict(action='batch', scheduled_at=self.at, items=[
+            dict(request_id=str(uuid4()), type=4, resource_id=resource.id) for _ in range(2)])
+        self.api(data, status=409)
+        self.assertEqual(self.api()['quota']['remaining'], 1)
+        self.assertFalse(resource.reservations.exists())
+        self.assertEqual(resource.recalculate_reference_count(), 0)
+
+    def test_sticker_collection_can_change_before_delivery(self):
+        asset = StickerAsset.objects.create(content_hash='a'*64, storage_key='sticker.png')
+        sticker = UserSticker.objects.create(user=self.me, asset=asset)
+        self.api(self.create(type=9, content=json.dumps({'sticker_id': sticker.id}), visibility='visible'))
+        sticker.delete()
+        self.assertFalse(delete_unreferenced_sticker_asset(asset))
+        self.assertEqual(self.api(user=self.peer)['items'][0]['payload']['sticker_asset_id'], asset.id)
+        self.due()
+        dispatch_batch()
+        self.assertEqual(json.loads(Message.objects.get(type=9).content)['asset_id'], asset.id)
+
+    def test_quote_mention_and_location(self):
+        original = Message.create(self.group, self.peer, 0, 'hello there')
+        data = self.create(content=f'hi <@{self.peer.pk}>', reply_to_message_id=original.id,
+                           excerpt=dict(offset=0, text='hello'))
+        preview = self.api(data, chat=self.group)['items'][0]
+        self.assertEqual(preview['reply_to']['content'], 'hello')
+        self.assertEqual(preview['mentions'][0]['user_id'], self.peer.id)
+        point = json.dumps(dict(latitude=30, longitude=120, address='park'))
+        self.assertEqual(self.api(self.create(type=6, content=point))['items'][0]['payload']['address'], 'park')
+        self.due()
+        dispatch_batch()
+        self.assertTrue(Message.objects.filter(type=6, chat=self.chat).exists())
+        self.assertTrue(Message.objects.filter(reply_to=original, chat_mentions__user=self.peer).exists())
 
     def test_visibility_permissions_and_preference(self):
         self.api(self.create(), user=self.peer, status=403)
