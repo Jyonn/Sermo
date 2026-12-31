@@ -1,4 +1,6 @@
+import datetime
 import json
+from unittest.mock import patch
 from django.test import TestCase, RequestFactory
 from django.utils import timezone
 from Config.models import CI, Config
@@ -6,6 +8,7 @@ from PlatformAdmin.views import FounderMedalView
 from PlatformAdmin.models import PlatformAuditLog
 from Space.models import Space
 from User.models import User, UserResourceInventory
+from User.growth_notifications import begin_growth_awards, growth_award_total, reset_growth_awards
 from utils import auth
 from smartdjango import Error
 
@@ -35,11 +38,55 @@ class FounderMedalTests(TestCase):
         cached = User.objects.prefetch_related('resource_inventory').get(id=self.user.id)
         self.assertEqual(cached.founder_medal_years(), [2026])
 
+    def test_bonus_is_immediate_per_year_and_not_an_admin_reward(self):
+        token = begin_growth_awards()
+        try:
+            self.update()
+            self.update()
+            self.assertEqual(growth_award_total(), 0)
+        finally:
+            reset_growth_awards(token)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.growth_score, 500)
+        self.assertEqual(self.user.growth_level, 3)  # password cap still applies
+        growth = self.user.calculate_growth()
+        self.assertEqual(growth['founder_medal_points'], 500)
+        self.assertEqual(growth['recent_events'][0]['key'], 'achievement:founder_medal:2026')
+        self.assertEqual(growth['recent_events'][0]['points'], 500)
+        self.assertEqual(growth['daily']['earned'], 0)
+        self.assertEqual(growth['weekly']['earned'], 0)
+        self.assertEqual(self.user.acknowledge_founder_medal(2026)['score'], 500)
+        with patch('PlatformAdmin.views.timezone.localdate', return_value=datetime.date(2027, 1, 1)):
+            self.update(year=2027)
+        self.assertEqual(self.user.reconcile_growth(), 1000)
+        self.assertEqual(self.user.growth_events.count(), 2)
+
+    def test_existing_medals_are_backfilled_once_unless_revoked(self):
+        for year, data in [(2026, {'acknowledged_at':'2026-01-01'}), (2027, {'revoked_at':'2027-01-01'})]:
+            UserResourceInventory.objects.create(user=self.user, reward_id=f'identity.founder.{year}',
+                resource_type='identity', source='system', metadata=data)
+        self.assertEqual(self.user.calculate_growth()['score'], 500)
+        self.assertEqual(self.user.calculate_growth()['pending_founder_medal_years'], [])
+        self.assertEqual(list(self.user.growth_events.values_list('event_key', flat=True)),
+                         ['achievement:founder_medal:2026'])
+
+    def test_bonus_and_medal_roll_back_together(self):
+        with patch('PlatformAdmin.views._audit', side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                self.update()
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.growth_score, 0)
+        self.assertFalse(self.user.growth_events.exists())
+        self.assertEqual(self.user.founder_medal_years(), [])
+
     def test_revocation_retains_history_and_regrant_restores(self):
         self.update()
         self.assertEqual(self.update(enabled=False)['founder_medal_years'], [])
         self.assertTrue(UserResourceInventory.objects.filter(user=self.user, reward_id='identity.founder.2026').exists())
+        self.assertEqual(self.user.reconcile_growth(), 500)
         self.assertEqual(self.update()['founder_medal_years'], [2026])
+        self.assertEqual(self.user.reconcile_growth(), 500)
+        self.assertEqual(self.user.growth_events.count(), 1)
 
     def test_ceremony_acknowledgement_is_persistent_and_idempotent(self):
         self.update()
@@ -68,3 +115,4 @@ class FounderMedalTests(TestCase):
         with self.assertRaises(Error):
             self.update(token=auth.get_login_token(self.user)['auth'])
         self.assertEqual(UserResourceInventory.objects.filter(user=self.user).count(), 0)
+        self.assertFalse(self.user.growth_events.exists())

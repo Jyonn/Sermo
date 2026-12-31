@@ -8,6 +8,8 @@ GROWTH_THRESHOLDS = [
     1200, 1500, 1850, 2250, 2700, 3200, 3800, 4500, 5300,
 ]
 
+FOUNDER_MEDAL_POINTS = 500
+FOUNDER_MEDAL_PREFIX = 'achievement:founder_medal:'
 DAILY_GROWTH_LIMIT = 40
 WEEKLY_GROWTH_LIMIT = 100
 
@@ -87,6 +89,11 @@ PERIODIC_EVENT_RULES = (
 
 
 def resolve_event_rule(event_key):
+    if event_key.startswith(FOUNDER_MEDAL_PREFIX):
+        year = event_key[len(FOUNDER_MEDAL_PREFIX):]
+        if re.fullmatch(r'[0-9]{4}', year) and int(year) >= 2026:
+            return GrowthEventRule(event_key, 'achievement', f'{year}年度创始人奖章', FOUNDER_MEDAL_POINTS)
+        return None
     entry = re.fullmatch(r'activity:number_duel_(entry|refund):[0-9a-f]{32}:(10|20|50)', event_key)
     if entry:
         spend = entry.group(1) == 'entry'

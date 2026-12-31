@@ -363,6 +363,7 @@ class FounderMedalView(View):
                 if not created and (medal.metadata or {}).get('revoked_at'):
                     medal.metadata = {'year': year}
                     medal.save(update_fields=['metadata'])
+                user.award_founder_medal_growth(year)
             else:
                 medal = user.resource_inventory.filter(reward_id=reward_id, resource_type=UserResourceTypeChoice.IDENTITY).first()
                 if medal:

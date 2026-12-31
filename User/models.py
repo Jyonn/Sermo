@@ -37,6 +37,8 @@ from User.growth import (
     ACTIVITY_PERSONALIZATION,
     DAILY_GROWTH_LIMIT,
     EVENT_RULES,
+    FOUNDER_MEDAL_POINTS,
+    FOUNDER_MEDAL_PREFIX,
     CAPABILITY_LEVEL_FALLBACKS,
     GROWTH_THRESHOLDS,
     LEVEL_REWARDS,
@@ -1146,12 +1148,24 @@ class User(models.Model):
             record_growth_award(awarded)
         return awarded
 
+    def award_founder_medal_growth(self, year):
+        # This runs in an admin request or during reconciliation, never toast the admin.
+        return self.award_growth(f'{FOUNDER_MEDAL_PREFIX}{year}', notify=False)
+
     def reconcile_growth(self):
         if self.is_official:
             return GROWTH_THRESHOLDS[-1]
         with transaction.atomic():
             locked = User.objects.select_for_update().get(id=self.id)
             events = list(locked.growth_events.select_for_update().order_by('created_at', 'id'))
+            # Backfill active medals issued before the bonus, including acknowledged ones.
+            years = locked.founder_medal_years()
+            if years:
+                credited = {event.event_key for event in events}
+                for year in years:
+                    key = f'{FOUNDER_MEDAL_PREFIX}{year}'
+                    if key not in credited and locked.award_founder_medal_growth(year):
+                        events.append(locked.growth_events.get(event_key=key))
             total = 0
             daily_totals = {}
             weekly_totals = {}
@@ -1252,6 +1266,7 @@ class User(models.Model):
             level_cap=level_cap,
             level_cap_reason=level_cap_reason,
             pending_founder_medal_years=self.founder_medal_years(pending_only=True),
+            founder_medal_points=0 if self.is_official else FOUNDER_MEDAL_POINTS,
             recent_events=[event.jsonl() for event in recent_events],
             daily=dict(
                 earned=GrowthEvent.period_points(self, 'daily', timezone.localdate().isoformat()),
@@ -1586,7 +1601,7 @@ class GrowthEvent(models.Model):
 
     def jsonl(self):
         return dict(
-            key=self.event_key.split(':20', 1)[0],
+            key=self.event_key if self.event_key.startswith(FOUNDER_MEDAL_PREFIX) else self.event_key.split(':20', 1)[0],
             category=self.category,
             title=self.title,
             points=self.points,
