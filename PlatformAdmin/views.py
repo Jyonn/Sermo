@@ -29,6 +29,7 @@ from PlatformAdmin.models import (
 from PlatformAdmin.validators import PlatformAdminErrors
 from Space.models import Space, SpaceFeatureGrant, SpaceFeatureKeyChoice
 from User.chat_date_magic import chat_date_magic_today
+from User.growth import FOUNDER_MEDAL_FIRST_YEAR
 from User.models import (
     NotificationDelivery,
     NotificationDeliveryStatusChoice,
@@ -288,6 +289,10 @@ class SpaceFeatureGrantView(View):
         return _space_payload(space)
 
 
+def founder_award_years():
+    return list(range(timezone.localdate().year, FOUNDER_MEDAL_FIRST_YEAR - 1, -1))
+
+
 class MemberListView(View):
     @auth.require_platform_admin
     def get(self, request, space_id):
@@ -299,8 +304,10 @@ class MemberListView(View):
             account_kind=UserAccountKindChoice.MEMBER,
         ).order_by('role', 'name_pinyin', 'id')
         payload = []
+        award_years = founder_award_years()
         for user in users:
             item = user.json_admin()
+            item['founder_award_years'] = award_years
             item['friend_count'] = Friendship.objects.filter(space=space, status=FriendshipStatusChoice.ACCEPTED).filter(Q(user_low=user) | Q(user_high=user)).count()
             item['chat_count'] = ChatMember.objects.filter(user=user, status=ChatMemberStatusChoice.ACTIVE, chat__is_deleted=False).count()
             item['statement_count'] = user.statements.filter(is_deleted=False).count()
@@ -345,7 +352,7 @@ class FounderMedalView(View):
     def post(self, request, user_id):
         data = _body(request)
         year, enabled = _value(data, 'year', None), _value(data, 'enabled', None)
-        if type(year) is not int or not 2026 <= year <= timezone.localdate().year:
+        if type(year) is not int or year not in founder_award_years():
             raise PlatformAdminErrors.MEDAL_YEAR_INVALID
         if type(enabled) is not bool:
             raise PlatformAdminErrors.SPACE_FEATURE_ENABLED_INVALID

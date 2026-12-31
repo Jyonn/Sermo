@@ -4,7 +4,7 @@ from unittest.mock import patch
 from django.test import TestCase, RequestFactory
 from django.utils import timezone
 from Config.models import CI, Config
-from PlatformAdmin.views import FounderMedalView
+from PlatformAdmin.views import FounderMedalView, MemberListView
 from PlatformAdmin.models import PlatformAuditLog
 from Space.models import Space
 from User.models import User, UserResourceInventory
@@ -106,8 +106,25 @@ class FounderMedalTests(TestCase):
             with self.assertRaises(Error):
                 self.user.acknowledge_founder_medal(year)
 
+    def test_admin_choices_start_at_2025_and_follow_the_server_year(self):
+        request = RequestFactory().get('/platform-admin/members',
+            HTTP_AUTHORIZATION=f'Bearer {self.token}')
+        with patch('PlatformAdmin.views.timezone.localdate', return_value=datetime.date(2027, 1, 1)):
+            members = MemberListView.as_view()(request, space_id=self.space.id)
+        self.assertEqual(members[0]['founder_award_years'], [2027, 2026, 2025])
+
+    def test_past_medals_are_independent_and_can_be_acknowledged(self):
+        self.update(year=2026)
+        self.assertEqual(self.update(year=2025)['founder_medal_years'], [2026, 2025])
+        self.assertEqual(self.user.acknowledge_founder_medal(2025)['pending_founder_medal_years'], [2026])
+        self.update(year=2025, enabled=False)
+        self.update(year=2025)
+        self.assertEqual(self.user.reconcile_growth(), 1000)
+        self.assertEqual(self.user.growth_events.count(), 2)
+        self.assertEqual(self.user.award_founder_medal_growth(2024), 0)
+
     def test_invalid_input_and_member_token_are_rejected(self):
-        for year in [True, '2026', 2025, timezone.localdate().year + 1]:
+        for year in [True, '2026', 2024, timezone.localdate().year + 1]:
             with self.assertRaises(Error):
                 self.update(year=year)
         with self.assertRaises(Error):

@@ -13,6 +13,9 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
+msgid "Award year must be between 2025 and the current year"
+msgstr "授奖年份须在 2025 年至今年之间"
+
 #, python-format
 msgid "%(actor)s added an anniversary “%(title)s” · %(day)s"
 msgstr "%(actor)s 添加了纪念日「%(title)s」 · %(day)s"
