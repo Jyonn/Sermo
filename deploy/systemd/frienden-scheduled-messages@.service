@@ -1,0 +1,15 @@
+[Unit]
+Description=Frienden scheduled chat delivery
+After=network-online.target mysql.service
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/frienden-backend-releases/%i
+EnvironmentFile=/etc/frienden-voice/backend.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/home/ubuntu/envs/sermo/bin/python manage.py deliver_scheduled_messages
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

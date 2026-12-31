@@ -1557,7 +1557,34 @@ class ChatReadState(models.Model):
         return mentions.exists()
 
 
+class ScheduledMessage(models.Model):
+    # Reservations have no message ID or read cursor until delivery.
+    chat = models.ForeignKey(Chat, on_delete=models.CASCADE)
+    user = models.ForeignKey(User, on_delete=models.CASCADE)
+    request_id = models.UUIDField()
+    delivery_id = models.UUIDField(default=uuid.uuid4, editable=False)
+    content = models.TextField()
+    visibility = models.CharField(max_length=10, default='private')
+    scheduled_at = models.DateTimeField()
+    created_at = models.DateTimeField(default=timezone.now)
+    status = models.CharField(max_length=10, default='pending')
+    version = models.PositiveIntegerField(default=1)
+    attempts = models.PositiveIntegerField(default=0)
+    next_attempt_at = models.DateTimeField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['user', 'request_id'], name='scheduled_unique_request'),
+        ]
+        indexes = [
+            models.Index(fields=['status', 'next_attempt_at', 'id'], name='scheduled_due'),
+            models.Index(fields=['user', 'created_at'], name='scheduled_year'),
+            models.Index(fields=['chat', 'status', 'scheduled_at'], name='scheduled_queue'),
+        ]
+
+
 class ChatUserPreference(models.Model):
+    hide_scheduled_messages = models.BooleanField(default=False, db_default=False)
     folder = models.CharField(max_length=24, blank=True, default='')
     priority = models.BooleanField(default=False)
     archived = models.BooleanField(default=False)

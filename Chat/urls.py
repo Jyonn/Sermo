@@ -1,4 +1,5 @@
 from django.urls import path
+from Chat.scheduled import ScheduledMessagesView
 from Chat.voice_views import VoiceCapabilityView, VoiceCurrentView, VoiceCreateView, VoiceActionView, VoiceWebhookView, VoiceMediaAdmissionView
 from User.home_city_views import ChatPeerWeatherView
 from Chat.weather_city import ChatWeatherCityView, ChatWeatherRequestView, ChatWeatherResponseView
@@ -37,6 +38,7 @@ urlpatterns = [
     path('voice/media-admission', VoiceMediaAdmissionView.as_view()),
     path('', ChatListView.as_view(), name='chat_list'),
     path('direct', DirectChatView.as_view(), name='direct_chat'),
+    path('<int:chat_id>/scheduled', ScheduledMessagesView.as_view()),
     path('<int:chat_id>/peer-weather', ChatPeerWeatherView.as_view(), name='chat_peer_weather'),
     path('<int:chat_id>/weather-city', ChatWeatherCityView.as_view(), name='chat_weather_city'),
     path('<int:chat_id>/weather-city/request', ChatWeatherRequestView.as_view(), name='chat_weather_request'),

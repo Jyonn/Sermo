@@ -2924,6 +2924,7 @@ class UserGestureLockPreference(models.Model):
 
 
 class UserStateEventKindChoice(Choice):
+    SCHEDULED_CHANGED = 'scheduled.changed'
     CHAT_READ = 'chat.read'
     CHAT_SHORTCUTS_CHANGED = 'chat_shortcuts.changed'
     CHATS_CHANGED = 'chats.changed'
