@@ -1,4 +1,5 @@
 import json
+from datetime import timedelta
 from django.views import View
 from django.db import transaction
 from django.utils import timezone
@@ -109,12 +110,11 @@ class WeChatMiniProgramLoginView(View):
                 onboarding_ticket=onboarding_ticket,
                 space=space.json(),
             )
-        user.log_login()
         return dict(
             created=False,
             user=user.json_me(),
             space=user.space.json(),
-            auth=auth.get_login_token(user, request),
+            auth=auth.get_login_token(user, request, interactive=True),
         )
 
 
@@ -141,8 +141,8 @@ class WeChatMiniProgramOnboardingView(View):
             invite_code=request.json.invite_code,
             join_receipt=request.json.join_receipt,
         )
-        user.log_login()
-        return dict(created=created, user=user.json_me(), space=user.space.json(), auth=auth.get_login_token(user, request))
+        return dict(created=created, user=user.json_me(), space=user.space.json(),
+                    auth=auth.get_login_token(user, request, interactive=True))
 
 
 class WeChatMiniProgramBindingView(View):
@@ -189,9 +189,20 @@ class UserMeView(View):
     @analyse.json(
         UserDeleteParams.password,
         UserDeleteParams.name_confirmation,
+        UserDeleteParams.expected_grace_days,
     )
+    @transaction.atomic
     def delete(self, request: Request):
-        user = request.user
+        # Recheck the credential under the same lock as login and token rotation.
+        user = User.objects.select_for_update().get(pk=request.user.pk)
+        if user.is_deleted or user.deletion_due_at or not RefreshToken.objects.filter(
+            user=user, login_id=request.login_id, revoked_at__isnull=True, expires_at__gt=timezone.now(),
+        ).exists():
+            raise auth.AuthErrors.REVOKED
+        days = user.deletion_grace_days
+        if request.json.expected_grace_days not in (None, days):
+            # Never turn a previously confirmed delayed deletion into an immediate one.
+            raise auth.AuthErrors.FORMAT
         if user.has_password:
             password = request.json.password
             if not password:
@@ -205,8 +216,18 @@ class UserMeView(View):
             if name_confirmation != user.name:
                 raise UserErrors.ACCOUNT_DELETE_NAME_CONFIRMATION_MISMATCH
 
-        user.remove()
-        RefreshToken.objects.filter(user=user, revoked_at__isnull=True).update(revoked_at=timezone.now())
+        now = timezone.now()
+        if days:
+            user.deletion_due_at = now + timedelta(days=days)
+            user.save(update_fields=['deletion_due_at'])
+        else:
+            user.remove()
+        RefreshToken.objects.filter(user=user, revoked_at__isnull=True).update(revoked_at=now)
+        AccountSwitchTicket.objects.filter(source_user=user, used_at__isnull=True).update(used_at=now)
+        AccountSwitchTicket.objects.filter(target_user=user, used_at__isnull=True).update(used_at=now)
+        WebPushSubscription.objects.filter(user=user, enabled=True).update(enabled=False, opted_in=False)
+        if days:
+            return dict(deletion_due_at=user.deletion_due_at.timestamp(), deletion_grace_days=days)
         return OK
 
 
@@ -331,8 +352,7 @@ class AccountSwitchExchangeView(View):
     @analyse.json(AuthParams.switch_ticket)
     def post(self, request: Request):
         user = AccountSwitchTicket.exchange(request.json.ticket)
-        user.log_login()
-        return dict(space=user.space.json(), auth=auth.get_login_token(user, request))
+        return dict(space=user.space.json(), auth=auth.get_login_token(user, request, interactive=True))
 
 
 class PrivateAccountView(View):

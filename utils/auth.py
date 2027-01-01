@@ -17,6 +17,7 @@ from Chat.models import Chat
 from Space.models import Space
 from Sermo.settings import SECRET_KEY
 from User.models import User, RefreshToken, WebPushSubscription
+from User.validators import UserErrors
 
 
 class Request(BaseRequest):
@@ -108,7 +109,7 @@ def _require_user(func, checker: Optional[Callable[[User], bool]] = None):
             raise AuthErrors.EXPIRED
         request.login_id = UUID(data['sid'])
         user = User.objects.filter(
-            pk=data['user_id'], is_deleted=False, refresh_tokens__login_id=request.login_id,
+            pk=data['user_id'], is_deleted=False, deletion_due_at__isnull=True, refresh_tokens__login_id=request.login_id,
             refresh_tokens__revoked_at__isnull=True, refresh_tokens__expires_at__gt=timezone.now(),
         ).first()
         if user is None:
@@ -151,8 +152,25 @@ def require_platform_admin(func):
     return wrapper
 
 
-def get_login_token(user: User, request=None):
-    return _session_payload(user, _issue_refresh_token(user, request=request))
+@transaction.atomic
+def get_login_token(user: User, request=None, *, interactive=False, ip=None):
+    # Only an authenticated sign-in can undo deletion. Token rotation and
+    # credential changes never restore an account, even on another device.
+    locked = User.objects.select_for_update().only('is_deleted', 'deletion_due_at').get(pk=user.pk)
+    if locked.is_deleted or (locked.deletion_due_at and locked.deletion_due_at <= timezone.now()):
+        raise UserErrors.USER_DELETED
+    cancelled = locked.deletion_due_at is not None
+    if cancelled:
+        if not interactive or user.deletion_due_at != locked.deletion_due_at:
+            raise AuthErrors.REVOKED
+        locked.deletion_due_at = None
+        locked.save(update_fields=['deletion_due_at'])
+    if interactive:
+        user.log_login(ip=ip)
+    result = _session_payload(user, _issue_refresh_token(user, request=request))
+    if cancelled:
+        result['deletion_cancelled'] = True
+    return result
 
 
 def _session_payload(user: User, token: RefreshToken):
@@ -253,7 +271,9 @@ def refresh_login_token(refresh_token: str, renewal_id=None, request=None):
         raise AuthErrors.FORMAT(details=_('Missing refresh token id'))
     # Removal and rotation must serialize on the same stable row, even when
     # the previous token has just been replaced by its successor.
-    user = User.objects.select_for_update().filter(pk=data['user_id'], is_deleted=False).first()
+    user = User.objects.select_for_update().filter(
+        pk=data['user_id'], is_deleted=False, deletion_due_at__isnull=True,
+    ).first()
     if user is None:
         raise AuthErrors.REVOKED
     tokens = RefreshToken.objects.select_for_update().filter(user=user)

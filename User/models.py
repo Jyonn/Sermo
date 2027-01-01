@@ -346,6 +346,7 @@ class User(models.Model):
     salt = models.CharField(max_length=vldt.SALT_MAX_LENGTH)
 
     is_deleted = models.BooleanField(default=False)
+    deletion_due_at = models.DateTimeField(null=True, blank=True, db_index=True)
     left_space_group_manually = models.BooleanField(default=False)
 
     class Meta:
@@ -377,7 +378,10 @@ class User(models.Model):
 
     @classmethod
     def jwt_login(cls, user_id):
-        return cls.index(user_id)
+        user = cls.index(user_id)
+        if user.deletion_due_at:
+            raise UserErrors.USER_FORBIDDEN
+        return user
 
     @classmethod
     def _assert_name_available(cls, space, name):
@@ -899,6 +903,10 @@ class User(models.Model):
         return self.account_level == UserAccountLevelChoice.VERIFIED
 
     @property
+    def deletion_grace_days(self):
+        return 15 if self.verified and not self.is_official else 0
+
+    @property
     def is_imported_placeholder(self):
         return self.account_kind == UserAccountKindChoice.IMPORTED_PLACEHOLDER
 
@@ -1035,8 +1043,9 @@ class User(models.Model):
         with transaction.atomic():
             self._cleanup_relations_for_removal()
             self.is_deleted = True
+            self.deletion_due_at = None
             self.lower_name = self._deleted_lower_name(self.id)
-            self.save(update_fields=['is_deleted', 'lower_name'])
+            self.save(update_fields=['is_deleted', 'lower_name', 'deletion_due_at'])
         return self
 
     def log_login(self, ip: str = None):
@@ -1502,6 +1511,7 @@ class User(models.Model):
             else ''
         )
         payload['home_city'] = place_payload(self.home_city_id, self.language) if self.home_city_id else None
+        payload['deletion_grace_days'] = self.deletion_grace_days
         payload['growth'] = self.calculate_growth()
         payload['welcome_message_count'] = self.welcome_message_templates.count()
         payload['resource_inventory'] = UserResourceInventory.payload_for(self)

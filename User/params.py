@@ -179,6 +179,7 @@ class UserPasswordRecoveryParams(metaclass=Params):
 
 
 class UserDeleteParams(metaclass=Params):
+    expected_grace_days = Validator('expected_grace_days').to(int).null().default(None)
     password = Validator('password') \
         .to(str) \
         .null().default(None) \

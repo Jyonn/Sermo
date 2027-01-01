@@ -234,10 +234,9 @@ class SpaceJoinView(View):
             invite_code=request.json.invite_code,
             join_receipt=request.json.join_receipt,
         )
-        user.log_login(ip=_extract_client_ip(request))
         return dict(
             space=space.json(),
-            auth=auth.get_login_token(user, request),
+            auth=auth.get_login_token(user, request, interactive=True, ip=_extract_client_ip(request)),
         )
 
 
@@ -883,8 +882,7 @@ class SpaceOfficialLoginExchangeView(View):
     )
     def post(self, request: Request):
         user = OfficialLoginTicket.exchange(request.json.token)
-        user.log_login(ip=_extract_client_ip(request))
         return dict(
             space=user.space.json(),
-            auth=auth.get_login_token(user, request),
+            auth=auth.get_login_token(user, request, interactive=True, ip=_extract_client_ip(request)),
         )

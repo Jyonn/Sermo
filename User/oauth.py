@@ -128,7 +128,7 @@ def grant_for_token(token, *, enforce_eligibility=True):
     grant = OAuthGrant.objects.select_related('user', 'user__space').filter(
         access_token_hash=hashlib.sha256(token.encode()).hexdigest(),
         access_expires_at__gt=timezone.now(), revoked_at__isnull=True,
-        user__is_deleted=False,
+        user__is_deleted=False, user__deletion_due_at__isnull=True,
     ).first()
     # Existing grants keep their original consent, even after an approved revision changes.
     if not grant or not approved(grant.client_id):

@@ -1,0 +1,11 @@
+[Unit]
+Description=Finalize Frienden account deletions after the protection period
+After=mysql.service
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/frienden-backend-releases/%i
+EnvironmentFile=/etc/frienden-voice/backend.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/home/ubuntu/envs/sermo/bin/python manage.py finalize_account_deletions
